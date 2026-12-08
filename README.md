@@ -1,0 +1,340 @@
+# MotoLoom
+
+MotoLoom is an independent, Linux-first Python library for discovering and
+controlling LEGO, Circuit Cubes and Makerzoid Bluetooth hubs. This is an early prototype:
+packet and simulated-connection tests pass, but **hardware support is not yet
+verified across all hub families**.
+
+## Install
+
+Python 3.10 or later, Linux with BlueZ and a working Bluetooth adapter are
+required. Install into a virtual environment:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
+```
+
+Bluetooth permissions depend on the Linux installation. A hub normally cannot
+be connected to this library and another application at the same time. The
+distribution and import package are both named `motoloom`.
+
+## Usage
+
+```python
+import asyncio
+
+from motoloom import Hub, HubKind, discover
+
+
+async def main():
+    hubs = await discover(timeout=10)
+    for hub in hubs:
+        print(hub.name, hub.address, hub.kind)
+
+    lego = next(hub for hub in hubs if hub.kind == HubKind.LEGO)
+    async with Hub(lego) as hub:
+        # Peripheral detection and sensor setup occur asynchronously.
+        await asyncio.sleep(2)
+        print(hub.peripherals)
+        if hub.peripherals.get("A") == "motor":
+            await hub.start_motor("A", 50)  # signed power: -100 to 100
+            try:
+                await asyncio.sleep(1)
+            finally:
+                await hub.stop_motor("A")
+
+        async for reading in hub.readings():
+            print(reading.port, reading.kind, reading.value)
+
+
+asyncio.run(main())
+```
+
+`await hub.set_power("A", 30)` changes the magnitude of a running motor while
+retaining its direction. Zero stops it; use `start_motor` to start it again.
+`hub.reading(port, kind)` returns the most recent `SensorReading`, or raises
+`HubError` if none is available. `timestamp` is from `time.monotonic()`, so
+callers can reject stale readings. The `readings()` iterator consumes one
+shared, bounded event queue; if it overflows, the oldest event is dropped and
+a warning is logged. Disconnects and sensor-setup errors are raised by the
+iterator. Sensor data is cleared on detach and disconnect.
+
+Each `Hub` is independent; keep multiple instances connected to control multiple
+hubs. LEGO port attachment is asynchronous. Circuit Cube and Makerzoid motor
+outputs are configured outputs, not proof that motors are attached.
+
+## Example scripts
+
+Run these from the project root after installation:
+
+```sh
+python examples/discover.py
+python examples/motor.py --address HUB_ADDRESS --port A
+python examples/sensors.py --address HUB_ADDRESS
+python examples/angle_motor.py --address HUB_ADDRESS --port B
+python examples/two_hubs.py --address HUB_ADDRESS --other-address OTHER_ADDRESS
+```
+
+The discovery example lists addresses and hub kinds. Use an exact address to
+select a device. For Makerzoid, add `--makerzoid-layout single_internal`,
+`two_external`, or `two_internal_one_external` to the relevant example.
+For the second hub in `two_hubs.py`, use `--other-makerzoid-layout` or
+`--other-confirm-circuit-cube` instead.
+Only for a verified Circuit Cube classified as `POSSIBLE_CIRCUIT_CUBE`, add
+`--confirm-circuit-cube`. Run each script with `--help` for its options.
+
+The motor and angle examples physically move motors: make the setup safe before
+running them. The sensors example prints tilt, distance, color, remote-button
+and hub-button readings until interrupted with Ctrl+C. Makerzoid distance
+channels can be reported even without an attached sensor.
+
+For Makerzoid, specify the physical layout explicitly:
+
+```python
+from motoloom import Hub, MakerzoidLayout
+
+hub = Hub(discovered_makerzoid, makerzoid_layout=MakerzoidLayout.TWO_EXTERNAL)
+```
+
+The other layouts are `SINGLE_INTERNAL` and `TWO_INTERNAL_ONE_EXTERNAL`.
+Unknown Nordic UART devices are returned as `POSSIBLE_CIRCUIT_CUBE`; only after
+verifying one is a Circuit Cube should it be opened with
+`Hub(device, confirm_circuit_cube=True)`.
+
+### Circuit Cube
+
+Select a discovered `HubKind.CIRCUIT_CUBE` and use ports `A`, `B`, and `C`:
+
+```python
+cube = next(h for h in await discover() if h.kind == HubKind.CIRCUIT_CUBE)
+async with Hub(cube) as hub:
+    await hub.start_motor("A", 40)
+    await hub.start_motor("B", -40)
+    await hub.set_power("B", 65)  # keeps B's reverse direction
+    await hub.stop_motor("B")     # does not stop A
+    # Leaving the context also stops A.
+```
+
+The Cube does not report motor attachment or expose sensors. If a Cube or LEGO
+connection times out, the library scans for a fresh advertisement and retries
+once; this can take over 28 seconds and does not guarantee a connection.
+
+### WeDo 2.0
+
+WeDo uses LEGO discovery and reports attached motor and sensor ports
+asynchronously. Tilt readings have kind `tilt` and contain two signed angles
+in degrees. A detached sensor's cached reading is cleared; after reattachment,
+wait for a fresh reading.
+
+### LEGO motor angle
+
+LWP3 motors reporting device types `0x26` or `0x27` support encoder position
+control. Wait for attachment, then check `supports_motor_position(port)`.
+Other motor types, WeDo, Circuit Cube and Makerzoid do not support this API.
+
+```python
+async with Hub(lego_device) as hub:
+    await asyncio.sleep(2)  # attachment reports are asynchronous
+    if hub.supports_motor_position("B"):
+        await hub.set_motor_zero("B")  # current position becomes zero
+        await hub.move_motor_to_angle("B", 90, speed=30)
+        print(hub.reading("B", "motor_angle").value)  # signed degrees
+        await hub.move_motor_to_angle("B", -90, speed=30)
+        await hub.stop_motor("B")  # release any holding force
+```
+
+Angles are signed 32-bit degrees relative to the chosen zero, not relative
+to the previous move. If no zero has been set, the first move sets it at the
+current position. `set_motor_zero()` and `move_motor_to_angle()` wait for hub
+feedback; only one position operation per hub may run at a time. Angle
+notifications are available via `reading(port, "motor_angle")` and
+`readings()` after zeroing; the latest reading may lag the completion event.
+A cancelled or failed operation attempts to stop the motor. An explicit motor
+command interrupts the position operation and applies the requested power;
+normal disconnect attempts to stop it. Interruption, cancellation or failure
+requires reconnection before further position commands, because delayed feedback
+cannot safely be matched to a later command. Stop failures are reported;
+Bluetooth loss cannot guarantee the motor stops.
+
+### LEGO Powered Up Remote
+
+Select the remote from `discover()` by its name or address and pass it to
+`Hub`. Button events are delivered through the same readings iterator:
+
+```python
+from motoloom import Hub, RemoteButtonState
+
+async with Hub(remote_device) as remote:
+    async for reading in remote.readings():
+        if reading.kind == "remote_button":
+            if reading.value == RemoteButtonState.PLUS:
+                print(reading.port, "plus pressed")
+            elif reading.value == RemoteButtonState.RELEASED:
+                print(reading.port, "released")
+        elif reading.kind == "hub_button":
+            print("center button pressed:", reading.value == 1)
+```
+
+Ports `A` and `B` are the left and right sides. Side-button readings use
+`RemoteButtonState.PLUS`, `MINUS`, `RED`, and `RELEASED` (values 1, 2, 3,
+and 0); repeated identical side-button notifications are suppressed.
+The green center button uses port `hub`, kind `hub_button`, and integer values
+1 (pressed) and 0 (released). A brief press is sufficient; holding the
+center button can switch the remote off.
+
+### Makerzoid Hub 1
+
+Hub 1 has one internal motor on port `A` and no external sensor sockets.
+Choose `SINGLE_INTERNAL` explicitly; the hub does not identify its layout.
+
+```python
+from motoloom import Hub, MakerzoidLayout
+
+async with Hub(makerzoid_device, makerzoid_layout=MakerzoidLayout.SINGLE_INTERNAL) as hub:
+    await hub.start_motor("A", 40)
+    await hub.set_power("A", 100)
+    await hub.stop_motor("A")
+```
+
+Nonzero power is mapped to the Makerzoid motor's usable range, so small
+percentage changes may map to the same hardware speed.
+
+### Makerzoid Hub 2
+
+Hub 2 has two external motor outputs, `A` and `B`. Select `TWO_EXTERNAL`;
+the library cannot detect which motor or sensor is physically connected.
+
+```python
+async with Hub(makerzoid_device, makerzoid_layout=MakerzoidLayout.TWO_EXTERNAL) as hub:
+    async for reading in hub.readings():
+        if reading.kind == "tilt" and reading.port == "makerzoid_tilt":
+            print("tilt angles:", reading.value)
+        elif reading.kind == "distance":
+            print(reading.port, "distance:", reading.value)
+```
+
+Distance readings are reported on `distance_1` and `distance_2`, independent
+of motor output letters. Unchanged Makerzoid readings are emitted at most
+once per second; changes are emitted immediately. Continue consuming
+`readings()` to avoid overflowing the bounded queue, including when values
+fluctuate.
+
+### Makerzoid Hub 3
+
+Hub 3 has two internal motors and one external motor output. Select
+`TWO_INTERNAL_ONE_EXTERNAL` to configure outputs `A`, `B` and `C`:
+
+```python
+async with Hub(makerzoid_device,
+               makerzoid_layout=MakerzoidLayout.TWO_INTERNAL_ONE_EXTERNAL) as hub:
+    await hub.start_motor("A", 40)
+    await hub.start_motor("B", -40)
+    await hub.stop_motor("A")  # B keeps running
+    # Leaving the context also stops B.
+```
+
+Use the Hub 2 reading example above for its distance and tilt telemetry.
+The physical output and sensor-channel mapping is not automatically detected.
+
+## Supported protocol scope
+
+| Family | Motor ports | Sensor readings |
+| --- | --- | --- |
+| WeDo 2.0 | A, B | tilt angles, motion/distance |
+| LEGO LWP3: City, BOOST, Control+ | A–D where present | tilt angles, motion/distance, BOOST color/distance |
+| LEGO Powered Up Remote | none | left, right and center buttons |
+| Circuit Cubes | A, B, C | none |
+| Makerzoid | A–C, depending on layout | tilt and two distance channels where supported |
+
+Actual ports and sensors depend on the hardware. LEGO attachment reports
+identify motors and sensors; Makerzoid layouts must be supplied by the caller.
+
+Sensor readings are named `tilt`, `distance`, and `color`. Tilt is `(x, y)` in
+degrees, with positive x right and positive y forward; Makerzoid uses
+`makerzoid_tilt`, and the BOOST built-in sensor uses `hub_tilt`. LEGO motion
+and combined color/distance values use a 0–10 scale, not a calibrated distance
+in centimetres. Color is a LEGO index 0–10, or 255 for no color. Makerzoid
+distance channels are `distance_1` and `distance_2` with values 0–6. Makerzoid
+telemetry may retain old sensor values after a sensor is unplugged; a timestamp
+does not prove physical attachment. Its single-internal-motor layout has no
+sensor sockets, so the library does not publish tilt or distance for it.
+Circuit Cubes and Makerzoid do not automatically detect motor
+attachment.
+
+Makerzoid motor power uses the app's tested mapping to its narrow 7–14 motor
+magnitude range. Circuit Cube uses a 0–255 magnitude; LEGO uses signed
+percentage power.
+
+**Motor safety:** disconnecting normally attempts to stop every motor started
+by this instance and reports failures. It also tries to stop a Cube, WeDo or
+Makerzoid motor after a write whose outcome is uncertain. If Bluetooth is lost, the library cannot
+guarantee a stop; switch the hub off manually if a motor keeps running.
+Commands issued by other clients or before connecting are not tracked.
+
+## Verification status
+
+Automated tests cover protocol packets, simulated connections, motor control,
+sensor decoding, BlueZ retry and connection-loss handling:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+On Linux, one Circuit Cube with three motors was tested on ports A, B and C:
+forward, reverse, power changes, independent simultaneous operation and
+automatic stopping on normal disconnect were confirmed by observation. Three
+consecutive reconnections succeeded after timeout-triggered rediscovery, but
+BlueZ has also produced connection aborts and timeouts; connection reliability
+is not guaranteed.
+
+One WeDo 2.0 hub with a motor and tilt sensor was tested on Linux. Motor
+direction, power changes and stopping on normal disconnect were confirmed by
+observation. Signed tilt readings changed on both axes, and unplugging and
+reconnecting the sensor cleared its old reading and produced a new one. The
+WeDo motion sensor was not tested. One connection attempt timed out; the
+timeout-recovery path is covered by simulated tests but has not been verified
+on this hardware.
+
+On Linux, a City Hub with a BOOST medium motor on B was zeroed and moved to
+90, -90 and 0 degrees; subsequent encoder readings were 92, -91 and 2 degrees.
+A separate 90-degree move was confirmed visually. Other position-capable
+motors and hubs have not yet been verified with this library.
+
+On one Control+ hub, a BOOST color/distance sensor on port A reported changing
+distance values and sometimes reported the expected white color index (10).
+Its reported color also fluctuated between other indices and no color for that
+white target; reliable color identification is not yet verified. The hub
+disconnected unexpectedly during testing. The other ports, other colors and
+Control+ motors were not verified on hardware.
+
+One Powered Up Remote was tested on Linux. All six side-button presses and
+releases, and a center-button press and release, produced the expected events.
+The remote subsequently disconnected unexpectedly; it was discoverable again,
+but the cause and connection reliability were not established.
+
+One Makerzoid Hub 1 was tested on Linux. Its internal motor moved in both
+directions, sped up after a power increase, stopped on command and stopped
+automatically on normal disconnect, as confirmed by observation. Three
+subsequent connections and normal disconnections succeeded.
+
+One Makerzoid Hub 2 was tested on Linux with a motor on output A, a tilt
+sensor and a distance sensor. Motor direction, power changes and both explicit
+and normal-disconnect stopping were confirmed by observation. Tilt readings
+changed on both axes. Distance channel 1 reported 0 with a hand close and 6
+with it away; channel 2 remained 0 and was not independently verified. Motor
+output B was not verified with a connected motor.
+
+One Makerzoid Hub 3 was tested on Linux with a distance sensor. Outputs A and B
+moved its left and right internal motors respectively; both changed speed,
+reversed and stopped on command. They also ran independently, and B stopped
+on normal disconnect. Distance channel 2 reported 0 close to a hand and 6
+with it away; channel 1 remained 0 and was not independently verified. An
+external motor on C and a tilt sensor were not tested.
+
+Other City configurations and BOOST hubs have not yet been verified with this
+library on hardware.
+Passing simulated tests does not establish hardware compatibility.
+
+

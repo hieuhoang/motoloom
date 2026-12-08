@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "motoloom"
+version = "0.1.0"
+description = "Async Bluetooth control for LEGO, Circuit Cubes and Makerzoid hubs"
+requires-python = ">=3.10"
+dependencies = ["bleak>=0.21,<3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
