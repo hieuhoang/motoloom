@@ -415,3 +415,13 @@ The light, battery, warning and passive-monitor additions have simulated tests
 but have not yet been verified on hardware.
 
 
+# Note to self
+## Add to PyPI
+source moto/bin/activate
+pip install build twine
+python -m build
+python -m twine check dist/motoloom-0.1.0*
+
+python -m twine upload -u __token__ dist/motoloom-0.1.0*
+
+
