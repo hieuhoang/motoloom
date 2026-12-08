@@ -3,13 +3,22 @@
 import argparse
 import asyncio
 
-from motoloom import discover
+from motoloom import HubScanner, discover
 
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=10, help="Scan duration in seconds")
+    parser.add_argument("--monitor", action="store_true",
+                        help="Continuously print advertisements and button states")
     args = parser.parse_args()
+    if args.monitor:
+        async with HubScanner() as scanner:
+            async for event in scanner.advertisements():
+                print(f"{event.hub.address}  {event.hub.name}  {event.hub.kind.value}"
+                      f"  {event.hub.rssi} dBm  button={event.button_pressed}"
+                      f"{' (inferred release)' if event.synthetic else ''}")
+        return
     hubs = await discover(timeout=args.timeout)
     if not hubs:
         print("No supported hubs found.")
@@ -18,4 +27,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nStopped")

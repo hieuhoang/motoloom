@@ -15,6 +15,7 @@ motor = importlib.import_module("motor")
 sensors = importlib.import_module("sensors")
 angle_motor = importlib.import_module("angle_motor")
 two_hubs = importlib.import_module("two_hubs")
+hub_status = importlib.import_module("hub_status")
 sys.path.pop(0)
 
 
@@ -44,6 +45,12 @@ class ExampleHub:
 
     async def stop_motor(self, port):
         self.calls.append(("stop", port))
+
+    async def read_battery_level(self):
+        return 75
+
+    async def set_light(self, red, green, blue, *, channels=None):
+        self.calls.append(("light", red, green, blue, channels))
 
     def supports_motor_position(self, port):
         return port == "A"
@@ -109,3 +116,17 @@ class ExampleTests(unittest.IsolatedAsyncioTestCase):
                         await two_hubs.main()
         self.assertFalse(first.connected)
         self.assertEqual(first.calls, [("disconnect",)])
+
+    async def test_hub_status_reads_battery_sets_light_and_reports_button(self):
+        hub = ExampleHub()
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["hub_status", "--address", "test",
+                                        "--rgb", "0", "255", "0", "--channels", "1", "3"]):
+            with patch.object(hub_status, "discover", new=AsyncMock(return_value=[])):
+                with patch.object(hub_status, "select_hub", return_value=hub):
+                    with patch.object(asyncio, "sleep", new=AsyncMock()):
+                        with contextlib.redirect_stdout(output):
+                            await hub_status.main()
+        self.assertIn("Battery percentage: 75", output.getvalue())
+        self.assertIn("hub_button = 0", output.getvalue())
+        self.assertEqual(hub.calls, [("light", 0, 255, 0, (1, 3)), ("disconnect",)])

@@ -41,6 +41,14 @@ class DiscoveredHub:
 
 
 @dataclass(frozen=True)
+class HubAdvertisement:
+    hub: DiscoveredHub
+    button_pressed: bool | None
+    timestamp: float
+    synthetic: bool = False
+
+
+@dataclass(frozen=True)
 class SensorReading:
     port: str
     kind: str

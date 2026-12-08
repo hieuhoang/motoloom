@@ -13,6 +13,8 @@ from .models import DiscoveredHub, HubError, HubKind, MakerzoidLayout, RemoteBut
 _LOG = logging.getLogger(__name__)
 _TYPES = {0x01: "motor", 0x02: "motor", 0x26: "motor", 0x27: "motor",
           0x22: "tilt", 0x23: "distance", 0x25: "color_distance"}
+_MAKER_COLORS = ((0, 0, 0), (255, 0, 0), (255, 128, 0), (255, 255, 0),
+                 (0, 255, 0), (0, 255, 255), (0, 0, 255), (128, 0, 255))
 
 
 class Hub:
@@ -40,10 +42,21 @@ class Hub:
         self._speeds: dict[str, int] = {}
         self._uncertain_motors: set[str] = set()
         self._maker_speeds = [0, 0, 0]
+        self._maker_lights = [0, 0, 0, 0]
+        self._light_port: int | None = None
+        self._light_color = (0, 0, 255)
+        self._warnings: set[tuple[str, str]] = set()
+        self._warning_task: asyncio.Task[None] | None = None
+        self._current_timer: asyncio.TimerHandle | None = None
+        self._stall_timers: dict[str, asyncio.TimerHandle] = {}
+        self._stall_positions: dict[str, int] = {}
+        self._stall_watching: set[str] = set()
+        self._stall_targets: dict[str, int] = {}
+        self._encoder_enabled: set[str] = set()
+        self._encoder_requested: set[str] = set()
         self._messages = p.LwpMessages()
         self._closing = False
         self._connecting = False
-        self._remote_hub_setup_scheduled = False
         self._motor_types: dict[str, int] = {}
         self._position_zeroed: set[str] = set()
         self._position_uncertain: set[str] = set()
@@ -74,6 +87,8 @@ class Hub:
         await self.disconnect()
 
     def _disconnected(self, _: object) -> None:
+        self._reset_safety()
+        self._light_port = None
         self._interrupt_position(None, "Hub disconnected during motor position command")
         for port in self._versions:
             self._versions[port] += 1
@@ -97,7 +112,9 @@ class Hub:
         self._connecting = True
         self._messages = p.LwpMessages()
         self._maker_speeds = [0, 0, 0]
-        self._remote_hub_setup_scheduled = False
+        self._maker_lights = [0, 0, 0, 0]
+        self._light_port = None
+        self._light_color = (0, 0, 255)
         self._events = asyncio.Queue(maxsize=1024)
         refreshed_device = False
         try:
@@ -148,6 +165,10 @@ class Hub:
             elif services.get_characteristic(p.LWP_CHAR) is not None:
                 self._protocol = "lwp"
                 await self._client.start_notify(p.LWP_CHAR, self._lwp_notification)
+                for command in (bytes((5, 0, 1, 2, 2)), bytes((5, 0, 1, 2, 5)),
+                                *(bytes((5, 0, 3, kind, operation))
+                                  for kind in (2, 4) for operation in (1, 3))):
+                    await self._write(p.LWP_CHAR, command)
             elif services.get_characteristic(p.WEDO_OUTPUT) is not None:
                 self._protocol = "wedo"
                 await self._setup_wedo()
@@ -204,6 +225,19 @@ class Hub:
                 await asyncio.sleep(0.15)
         await self._client.start_notify(p.WEDO_PORTS, self._wedo_port_notification)
         await self._client.start_notify(p.WEDO_VALUES, self._wedo_value_notification)
+        for uuid, callback in ((p.WEDO_BUTTON, self._wedo_button_notification),
+                               (p.WEDO_HIGH_CURRENT, self._wedo_high_current_notification)):
+            characteristic = self._client.services.get_characteristic(uuid)
+            if characteristic is not None and "notify" in characteristic.properties:
+                if "read" in characteristic.properties:
+                    try:
+                        callback(None, await self._client.read_gatt_char(characteristic))
+                    except BleakError:
+                        _LOG.warning("Initial read of %s failed", uuid, exc_info=True)
+                try:
+                    await self._client.start_notify(uuid, callback)
+                except BleakError:
+                    _LOG.warning("Optional notification subscription %s failed", uuid, exc_info=True)
         for port in ("A", "B"):
             kind = self._peripherals.get(port)
             command = (p.wedo_sensor_setup(port, 0x22 if kind == "tilt" else 0x23)
@@ -214,6 +248,11 @@ class Hub:
         for port, kind in tuple(self._peripherals.items()):
             if kind in ("tilt", "distance"):
                 await self._configure(port, kind, self._versions[port])
+        try:
+            await self._write(p.WEDO_INPUT, bytes((1, 2, 3, 0x15, 0, 1, 0, 0, 0, 0, 1)),
+                              response=False)
+        except BleakError:
+            _LOG.warning("WeDo current monitoring setup failed", exc_info=True)
 
     def _schedule(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro)
@@ -250,6 +289,9 @@ class Hub:
                 and self._motor_types.get(port) == (device_type if kind == "motor" else None)):
             return
         self._interrupt_position(port, f"Peripheral on {port} changed")
+        self._stop_stall_watch(port)
+        self._encoder_enabled.discard(port)
+        self._encoder_requested.discard(port)
         self._motor_types.pop(port, None)
         self._position_zeroed.discard(port)
         self._position_motors.discard(port)
@@ -265,19 +307,206 @@ class Hub:
                 self._motor_types[port] = device_type
             if kind in ("tilt", "distance", "color_distance", "remote_button"):
                 self._schedule(self._configure_attached(port, kind, self._versions[port]))
-            if kind == "remote_button" and not self._remote_hub_setup_scheduled:
-                self._remote_hub_setup_scheduled = True
-                self._schedule(self._configure_remote_hub_button())
-
-    async def _configure_remote_hub_button(self) -> None:
-        await self._write(p.LWP_CHAR, bytes((5, 0, 1, 2, 2)))
-        await self._write(p.LWP_CHAR, bytes((5, 0, 1, 2, 5)))
-
     async def _configure_attached(self, port: str, kind: str, version: int) -> None:
         await self._configure(port, kind, version)
         if self._protocol == "wedo":
             await asyncio.sleep(0.6)
             await self._configure(port, kind, version)
+
+    def _reset_safety(self) -> None:
+        if self._current_timer:
+            self._current_timer.cancel()
+            self._current_timer = None
+        for timer in self._stall_timers.values():
+            timer.cancel()
+        self._stall_timers.clear()
+        self._stall_positions.clear()
+        self._stall_watching.clear()
+        self._stall_targets.clear()
+        self._encoder_enabled.clear()
+        self._encoder_requested.clear()
+        self._warnings.clear()
+        if self._warning_task:
+            self._warning_task.cancel()
+
+    def _current_warning(self) -> None:
+        self._current_timer = None
+        if self.connected and not self._closing:
+            self._set_warning("hub", "high_load", True)
+
+    def _set_warning(self, port: str, kind: str, active: bool) -> None:
+        key = (port, kind)
+        if (key in self._warnings) == active:
+            return
+        if active:
+            self._warnings.add(key)
+        else:
+            self._warnings.discard(key)
+        self._publish(port, kind, int(active))
+        if self.connected and not self._closing and self._warning_task is None:
+            self._start_flashing()
+
+    def _start_flashing(self) -> None:
+        task = asyncio.create_task(self._flash_warnings())
+        self._warning_task = task
+        self._tasks.add(task)
+
+        def finished(done: asyncio.Task[None]) -> None:
+            self._tasks.discard(done)
+            if self._warning_task is done:
+                self._warning_task = None
+            if not done.cancelled() and (error := done.exception()) is not None:
+                _LOG.error("Hub warning light failed", exc_info=error)
+                self._emit(HubError(f"Hub warning light failed: {error}"))
+            elif self._warnings and self.connected and not self._closing:
+                self._start_flashing()
+
+        task.add_done_callback(finished)
+
+    async def _flash_warnings(self) -> None:
+        lit = True
+        while self._warnings and self.connected and not self._closing:
+            try:
+                await self._write_light((255, 0, 0) if lit else (0, 0, 0))
+            except (BleakError, HubError) as error:
+                _LOG.warning("Could not display hub safety warning: %s", error)
+            lit = not lit
+            await asyncio.sleep(0.5)
+        if self.connected and not self._closing:
+            try:
+                await self._write_light(self._light_color)
+            except (BleakError, HubError) as error:
+                _LOG.warning("Could not restore hub light after warning: %s", error)
+
+    def _watch_stall(self, port: str, target: int | None = None) -> None:
+        self._stop_stall_watch(port)
+        self._stall_watching.add(port)
+        if target is not None:
+            self._stall_targets[port] = target
+        self._stall_timers[port] = asyncio.get_running_loop().call_later(
+            1, self._stall_no_data, port)
+
+    def _stall_no_data(self, port: str) -> None:
+        self._stall_timers.pop(port, None)
+        if port in self._stall_watching:
+            _LOG.warning("No encoder feedback for motor %s; stall monitoring unavailable", port)
+
+    def _stall_timeout(self, port: str) -> None:
+        self._stall_timers.pop(port, None)
+        if port in self._stall_watching:
+            self._set_warning(port, "motor_stall", True)
+
+    def _update_stall(self, port: str, angle: int) -> None:
+        if port not in self._stall_watching:
+            return
+        target = self._stall_targets.get(port)
+        if target is not None and abs(target - angle) <= 2:
+            timer = self._stall_timers.pop(port, None)
+            if timer:
+                timer.cancel()
+            self._stall_positions[port] = angle
+            self._set_warning(port, "motor_stall", False)
+            return
+        previous = self._stall_positions.get(port)
+        if previous is not None and abs(angle - previous) < 2:
+            return
+        self._stall_positions[port] = angle
+        timer = self._stall_timers.pop(port, None)
+        if timer:
+            timer.cancel()
+        self._set_warning(port, "motor_stall", False)
+        self._stall_timers[port] = asyncio.get_running_loop().call_later(
+            1, self._stall_timeout, port)
+
+    def _stop_stall_watch(self, port: str) -> None:
+        timer = self._stall_timers.pop(port, None)
+        if timer:
+            timer.cancel()
+        self._stall_positions.pop(port, None)
+        self._stall_watching.discard(port)
+        self._stall_targets.pop(port, None)
+        self._set_warning(port, "motor_stall", False)
+
+    async def read_battery_level(self) -> int | None:
+        """Read the standard battery percentage, or None if unavailable."""
+        if not self.connected:
+            raise HubError("Hub is disconnected")
+        characteristic = self._client.services.get_characteristic(p.BATTERY_LEVEL)
+        if characteristic is None or "read" not in characteristic.properties:
+            return None
+        value = await self._client.read_gatt_char(characteristic)
+        if len(value) != 1 or value[0] > 100:
+            raise HubError("Invalid battery level response")
+        return value[0]
+
+    async def set_light(self, red: int, green: int, blue: int, *,
+                        channels: tuple[int, ...] | None = None) -> None:
+        """Set a hub light using RGB components from 0 to 255."""
+        color = (red, green, blue)
+        if any(isinstance(c, bool) or not isinstance(c, int) or not 0 <= c <= 255
+               for c in color):
+            raise ValueError("RGB components must be integers from 0 to 255")
+        if not self.connected or self._closing:
+            raise HubError("Hub is disconnected or disconnecting")
+        if self._protocol == "cube":
+            raise HubError("Circuit Cube light control is not supported")
+        if self._protocol == "makerzoid":
+            count = 4 if self.layout == MakerzoidLayout.TWO_INTERNAL_ONE_EXTERNAL else 2
+            selected = tuple(range(1, count + 1)) if channels is None else channels
+            if not selected or any(isinstance(c, bool) or not isinstance(c, int)
+                                   or not 1 <= c <= count for c in selected):
+                raise ValueError(f"Light channels must be between 1 and {count}")
+            index = min(range(len(_MAKER_COLORS)),
+                        key=lambda i: sum((a - b) ** 2 for a, b in zip(color, _MAKER_COLORS[i])))
+            async with self._lock:
+                if not self.connected or self._closing:
+                    raise HubError("Hub is disconnected or disconnecting")
+                if self._uncertain_motors:
+                    raise HubError("Stop uncertain Makerzoid motors before changing lights")
+                lights = self._maker_lights.copy()
+                for channel in selected:
+                    lights[channel - 1] = index
+                characteristic = self._require_characteristic(p.UART_WRITE)
+                await self._client.write_gatt_char(
+                    characteristic, p.makerzoid_frame(self._maker_speeds, lights),
+                    response="write" in characteristic.properties)
+                self._maker_lights = lights
+            return
+        if channels is not None:
+            raise ValueError("Light channels are only supported on Makerzoid")
+        if self._protocol == "lwp" and self._light_port is None:
+            raise HubError("Hub RGB light has not been detected")
+        self._light_color = color
+        if not self._warnings:
+            await self._write_light(color)
+
+    async def _write_light(self, color: tuple[int, int, int]) -> None:
+        if not self.connected or self._closing:
+            raise HubError("Hub is disconnected or disconnecting")
+        async with self._lock:
+            if not self.connected or self._closing:
+                raise HubError("Hub is disconnected or disconnecting")
+            if self._protocol == "lwp":
+                if self._light_port is None:
+                    raise HubError("Hub RGB light has not been detected")
+                port = self._light_port
+                characteristic = self._require_characteristic(p.LWP_CHAR)
+                response = "write" in characteristic.properties
+                await self._client.write_gatt_char(
+                    characteristic, bytes((10, 0, 0x41, port, 1, 1, 0, 0, 0, 0)), response=response)
+                await self._client.write_gatt_char(
+                    characteristic, bytes((10, 0, 0x81, port, 0x11, 0x51, 1, *color)),
+                    response=response)
+            elif self._protocol == "wedo":
+                characteristic = self._require_characteristic(p.WEDO_INPUT)
+                await self._client.write_gatt_char(
+                    characteristic, bytes((1, 2, 6, 0x17, 1, 1, 0, 0, 0, 2, 1)),
+                    response=False)
+                characteristic = self._require_characteristic(p.WEDO_OUTPUT)
+                await self._client.write_gatt_char(
+                    characteristic, bytes((6, 4, 3, *color)), response=True)
+            else:
+                raise HubError("Hub light control is not supported")
 
     def _publish(self, port: str, kind: str, value: int | tuple[int, int],
                  *, repeat_interval: float = 0) -> None:
@@ -322,6 +551,23 @@ class Hub:
             self._attached(port, kind)
 
     def _wedo_value_notification(self, _: object, data: bytearray) -> None:
+        if len(data) >= 2 and data[1] == 3:
+            if len(data) != 4 or data[3] >= 128:
+                _LOG.warning("Invalid WeDo current measurement: %s", data)
+                return
+            current = int.from_bytes(data[2:4], "little")
+            self._publish("hub", "current_ma", current, repeat_interval=1)
+            if current > 600:
+                if ("hub", "high_load") not in self._warnings and self._current_timer is None:
+                    self._current_timer = asyncio.get_running_loop().call_later(
+                        0.7, self._current_warning)
+            else:
+                if self._current_timer:
+                    self._current_timer.cancel()
+                    self._current_timer = None
+                if current < 450:
+                    self._set_warning("hub", "high_load", False)
+            return
         if len(data) < 3 or data[1] not in (1, 2):
             return
         port = chr(64 + data[1])
@@ -330,6 +576,18 @@ class Hub:
             self._publish(port, "tilt", (p.signed(data[2]), p.signed(data[3])))
         elif kind == "distance" and len(data) == 3:
             self._publish(port, "distance", data[2])
+
+    def _wedo_button_notification(self, _: object, data: bytearray) -> None:
+        if len(data) == 1 and data[0] in (0, 1):
+            self._publish("hub", "hub_button", data[0])
+        elif data:
+            _LOG.warning("Invalid WeDo button value: %s", data)
+
+    def _wedo_high_current_notification(self, _: object, data: bytearray) -> None:
+        if len(data) == 1 and data[0] in (0, 1):
+            self._set_warning("hub", "high_current", bool(data[0]))
+        elif data:
+            _LOG.warning("Invalid WeDo high-current value: %s", data)
 
     def _lwp_notification(self, _: object, data: bytearray) -> None:
         try:
@@ -343,6 +601,19 @@ class Hub:
             if len(payload) < 3:
                 continue
             kind, port_id = payload[1], payload[2]
+            if kind == 0x03 and port_id in (2, 4):
+                if len(payload) == 5 and payload[3] == 4 and payload[4] in (0, 255):
+                    self._set_warning("hub", "high_current" if port_id == 2 else "over_power",
+                                      payload[4] == 255)
+                elif len(payload) >= 4 and payload[3] == 4:
+                    _LOG.warning("Invalid LWP3 overload notification: %s", payload)
+                continue
+            if kind == 0x05 and len(payload) >= 4 and port_id == 0x03:
+                _LOG.warning("Hub rejected overload alert request: %#x", payload[3])
+                continue
+            if kind == 0x05 and len(payload) >= 4 and port_id == 0x01:
+                _LOG.warning("Hub rejected button request: %#x", payload[3])
+                continue
             if kind == 0x01 and len(payload) == 5 and port_id == 0x02 and payload[3] == 0x06:
                 if payload[4] in (0, 1):
                     self._publish("hub", "hub_button", payload[4])
@@ -365,6 +636,13 @@ class Hub:
                         elif status & 0x02:
                             self._position_result(None, "command")
                 continue
+            if kind == 0x04 and len(payload) >= 14 and payload[3] == 1:
+                if (payload[4] | payload[5] << 8) == 0x17:
+                    self._light_port = port_id
+                    continue
+            if kind == 0x04 and len(payload) == 4 and payload[3] == 0 and port_id == self._light_port:
+                self._light_port = None
+                continue
             port = "hub_tilt" if port_id == 0x3A else (
                 chr(65 + port_id) if port_id < 4 else None)
             if port is None:
@@ -381,6 +659,13 @@ class Hub:
             elif kind == 0x47 and len(payload) == 9:
                 enabled = payload[3] == 2 and payload[8] == 1
                 if port in self._motor_types:
+                    if enabled:
+                        self._encoder_enabled.add(port)
+                    else:
+                        self._encoder_enabled.discard(port)
+                        self._encoder_requested.discard(port)
+                        self._stop_stall_watch(port)
+                        _LOG.warning("Encoder notifications disabled for motor %s", port)
                     if not enabled:
                         self._position_zeroed.discard(port)
                         self._readings.pop((port, "motor_angle"), None)
@@ -405,9 +690,11 @@ class Hub:
                         _LOG.warning("Invalid remote button value: %s", value[0])
                     elif (previous := self._readings.get((port, "remote_button"))) is None or previous.value != button:
                         self._publish(port, "remote_button", button)
-                elif peripheral == "motor" and port in self._position_zeroed and len(value) == 4:
+                elif peripheral == "motor" and len(value) == 4 and port in self._encoder_enabled:
                     angle = int.from_bytes(value, "little", signed=True)
-                    self._publish(port, "motor_angle", angle)
+                    self._update_stall(port, angle)
+                    if port in self._position_zeroed:
+                        self._publish(port, "motor_angle", angle)
                     if port == self._position_port:
                         self._position_update_settle(angle)
                 elif peripheral == "color_distance" and len(value) == 4:
@@ -509,6 +796,8 @@ class Hub:
         try:
             async with self._motor_lock:
                 self._check_position_operation(port, generation, version)
+                if target is not None:
+                    self._watch_stall(port, target)
                 await asyncio.wait_for(
                     self._write(p.LWP_CHAR, command, port_version=(port, version),
                                 uncertain_motor=port if target is not None else None),
@@ -537,6 +826,8 @@ class Hub:
             return stopped_near_target
         finally:
             if settled is not None:
+                if self._stall_targets.get(port) == target:
+                    self._stop_stall_watch(port)
                 if self._position_settle_timer is not None:
                     self._position_settle_timer.cancel()
                     self._position_settle_timer = None
@@ -629,7 +920,24 @@ class Hub:
             if self._closing:
                 raise HubError("Hub is disconnecting")
             self._interrupt_position(port, "Motor position command interrupted")
-            await self._set_motor(port, power)
+            self._motor_port(port)
+            if power and self.supports_motor_position(port) and port not in self._encoder_requested:
+                self._encoder_requested.add(port)
+                try:
+                    await self._write(p.LWP_CHAR, p.lwp_position_setup(port),
+                                      port_version=(port, self._versions[port]))
+                except Exception:
+                    self._encoder_requested.discard(port)
+                    raise
+            if power and self.supports_motor_position(port):
+                self._watch_stall(port)
+            else:
+                self._stop_stall_watch(port)
+            try:
+                await self._set_motor(port, power)
+            except BaseException:
+                self._stop_stall_watch(port)
+                raise
 
     async def _set_motor(self, port: str, power: int) -> None:
         self._motor_port(port)
@@ -641,7 +949,7 @@ class Hub:
                 characteristic = self._require_characteristic(p.UART_WRITE)
                 self._uncertain_motors.add(port)
                 await self._client.write_gatt_char(
-                    characteristic, p.makerzoid_frame(speeds),
+                    characteristic, p.makerzoid_frame(speeds, self._maker_lights),
                     response="write" in characteristic.properties)
                 self._maker_speeds = speeds
         elif self._protocol == "cube":
@@ -671,6 +979,8 @@ class Hub:
             if port not in self._speeds:
                 raise HubError(f"Motor on {port} is not running")
             await self._set_motor(port, power if self._speeds[port] > 0 else -power)
+            if not power:
+                self._stop_stall_watch(port)
 
     async def stop_motor(self, port: str) -> None:
         await self.start_motor(port, 0)
@@ -690,6 +1000,7 @@ class Hub:
                         except Exception as error:
                             failures.append(error)
         finally:
+            self._reset_safety()
             await self._cancel_tasks()
             try:
                 if self.connected:

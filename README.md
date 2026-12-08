@@ -71,8 +71,10 @@ Run these from the project root after installation:
 
 ```sh
 python examples/discover.py
+python examples/discover.py --monitor
 python examples/motor.py --address HUB_ADDRESS --port A
 python examples/sensors.py --address HUB_ADDRESS
+python examples/hub_status.py --address HUB_ADDRESS --rgb 255 0 0
 python examples/angle_motor.py --address HUB_ADDRESS --port B
 python examples/two_hubs.py --address HUB_ADDRESS --other-address OTHER_ADDRESS
 ```
@@ -89,6 +91,79 @@ The motor and angle examples physically move motors: make the setup safe before
 running them. The sensors example prints tilt, distance, color, remote-button
 and hub-button readings until interrupted with Ctrl+C. Makerzoid distance
 channels can be reported even without an attached sensor.
+`hub_status.py` also prints button and safety readings; omit `--rgb` to leave
+the light unchanged. Circuit Cubes do not support light control.
+
+## Hub lights, battery and warnings
+
+```python
+async with Hub(lego_device) as hub:
+    print(await hub.read_battery_level())  # percentage or None if unavailable
+    await asyncio.sleep(2)  # wait for the LWP3 light's attachment report
+    await hub.set_light(0, 0, 255)  # RGB components 0–255
+    async for reading in hub.readings():
+        if reading.kind in ("hub_button", "high_current", "over_power",
+                            "high_load", "motor_stall"):
+            print(reading.port, reading.kind, reading.value)
+```
+
+Battery uses the standard BLE Battery Level characteristic if readable; not
+all hubs expose it. Reads are on demand and errors are reported. LEGO light
+control uses the attached RGB port, including the remote's distinct port; it
+raises `HubError` until the LWP3 attachment report arrives. WeDo selects RGB
+mode before writing. Circuit Cube lights are not supported.
+
+Makerzoid lights use the nearest of eight supported colors. By default
+`set_light` sets all channels; specify `channels=(1, 3)` for individual
+channels on the two-internal-motor layout (1–2 front, 3–4 back). Other layouts
+have channels 1–2. Motor and light writes share a frame and preserve each
+other's most recently written values. The initial light state is unknown, so
+the first motor command sets the lights to off unless `set_light` was called
+first; state set by another client cannot be recovered.
+If a Makerzoid motor write has an uncertain outcome, light changes are rejected
+until the affected motor has been successfully stopped.
+
+Safety readings are transition events with value 1 for active and 0 for
+cleared: `high_current` (WeDo/LWP3), `over_power` (LWP3), `high_load`
+(WeDo current), and `motor_stall` (LWP3 encoder motors, on the motor port).
+WeDo `current_ma` readings are also emitted. High load activates after current
+exceeds 600 mA for 0.7 seconds and clears below 450 mA. Stall monitoring needs
+enabled encoder feedback: less than 2 degrees of progress for one second
+triggers a warning while moving, except near an angle target. If encoder data
+is unavailable, the library logs a warning rather than reporting a stall.
+Warnings do **not** stop motors; when possible, the LEGO light flashes red/off
+and restores the latest requested color once all warnings clear. Hub firmware
+may not report electrical alerts, and high load is not proof of a stalled motor.
+These warnings are not a safety guarantee; stop the hub manually if necessary.
+
+## Passive hub discovery and identification
+
+`discover()` remains a timed, one-shot search. For continuous discovery and
+advertisement-based identification without connecting:
+
+```python
+from motoloom import HubScanner
+
+async with HubScanner() as scanner:
+    async for event in scanner.advertisements():
+        print(event.hub.address, event.hub.name, event.button_pressed)
+```
+
+`button_pressed` is `True` or `False` when a recognized button state is
+present, and `None` when the advertisement does not contain one. It is not a
+button-release event in that case. WeDo and BOOST broadcast their button state;
+BOOST's held values 1 and 2 both mean pressed. If a pressed BOOST stops
+advertising for two seconds, the scanner emits a release with `synthetic=True`.
+All received advertisements from that hub restart the silence timer. The
+scanner yields each recognized advertisement, not just changes, through one
+bounded queue; overflow drops the oldest event with a log warning. It does
+not connect or automatically reconnect. Advertisement ordering depends on
+BlueZ delivery; controller timestamps are not available through this API.
+Button broadcasts on other hub families are not verified.
+
+Connected WeDo and LWP3 hubs publish `hub_button` readings on port `hub`;
+availability depends on the hub and its firmware. Circuit Cubes do not expose
+button state. The Powered Up Remote's side buttons remain separate readings.
 
 For Makerzoid, specify the physical layout explicitly:
 
@@ -336,5 +411,7 @@ external motor on C and a tilt sensor were not tested.
 Other City configurations and BOOST hubs have not yet been verified with this
 library on hardware.
 Passing simulated tests does not establish hardware compatibility.
+The light, battery, warning and passive-monitor additions have simulated tests
+but have not yet been verified on hardware.
 
 

@@ -154,7 +154,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HubError):
             await hub.move_motor_to_angle("B", 90)
         await hub.move_motor_to_angle("A", -90, 50)
-        commands = [data for _, data, _ in hub._client.writes]
+        commands = [data for _, data, _ in hub._client.writes][6:]
         self.assertEqual(commands, [p.lwp_position_setup("A"), p.lwp_position_zero("A"),
                                     p.lwp_position_goto("A", -90, 50, brake=False)])
         hub._client.notify(p.LWP_CHAR, [8, 0, 0x45, 0, 166, 255, 255, 255])
@@ -162,7 +162,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await hub.move_motor_to_angle("A", 90, 30)
         self.assertEqual(hub._client.writes[-1][1],
                          p.lwp_position_goto("A", 90, 30, brake=False))
-        self.assertEqual(len(hub._client.writes), 4)
+        self.assertEqual(len(hub._client.writes), 10)
         hub._client.notify(p.LWP_CHAR, attach(0, 0x27))
         with self.assertRaises(HubError):
             hub.reading("A", "motor_angle")
@@ -631,6 +631,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub._client.fail_once_data.add(p.makerzoid_frame([50, 0, 0]))
         with self.assertRaises(BleakError):
             await hub.start_motor("A", 50)
+        with self.assertRaisesRegex(HubError, "uncertain"):
+            await hub.set_light(255, 0, 0)
         await hub.disconnect()
         self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([0, 0, 0]))
 
@@ -652,3 +654,142 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             await late_start
         motor_writes = [data for _, data, _ in hub._client.writes if data[2] == 0x81]
         self.assertEqual(motor_writes, [p.lwp_motor("A", 50), p.lwp_motor("A", 0)])
+
+    async def test_lwp_light_uses_detected_remote_port_and_button_setup(self):
+        FakeClient.uuids = (p.LWP_CHAR,)
+        FakeClient.initial = {p.LWP_CHAR: [attach(0x34, 0x17)]}
+        hub = Hub(device(HubKind.LEGO))
+        await hub.connect()
+        await hub.set_light(12, 34, 56)
+        self.assertEqual([data for _, data, _ in hub._client.writes[-2:]], [
+            bytes([10, 0, 0x41, 0x34, 1, 1, 0, 0, 0, 0]),
+            bytes([10, 0, 0x81, 0x34, 0x11, 0x51, 1, 12, 34, 56])])
+        hub._client.notify(p.LWP_CHAR, [6, 0, 1, 2, 6, 1])
+        self.assertEqual(hub.reading("hub", "hub_button").value, 1)
+        hub._client.notify(p.LWP_CHAR, [5, 0, 4, 0x34, 0])
+        with self.assertRaisesRegex(HubError, "not been detected"):
+            await hub.set_light(1, 2, 3)
+        await hub.disconnect()
+
+    async def test_makerzoid_light_channels_preserve_motor_state_and_reverse(self):
+        FakeClient.uuids = (p.UART_WRITE, p.UART_NOTIFY)
+        hub = Hub(device(HubKind.MAKERZOID),
+                  makerzoid_layout=MakerzoidLayout.TWO_INTERNAL_ONE_EXTERNAL)
+        await hub.connect()
+        await hub.start_motor("A", -50)
+        await hub.set_light(0, 255, 0, channels=(1, 3))
+        self.assertEqual(hub._client.writes[-1][1],
+                         p.makerzoid_frame([-50, 0, 0], [4, 0, 4, 0]))
+        await hub.start_motor("B", 80)
+        self.assertEqual(hub._client.writes[-1][1],
+                         p.makerzoid_frame([-50, 80, 0], [4, 0, 4, 0]))
+        await hub.set_light(0, 0, 255, channels=(2, 4))
+        await hub.disconnect()
+        self.assertEqual(hub._client.writes[-1][1],
+                         p.makerzoid_frame([0, 0, 0], [4, 6, 4, 6]))
+
+    async def test_makerzoid_failed_light_write_does_not_change_tracked_frame(self):
+        FakeClient.uuids = (p.UART_WRITE, p.UART_NOTIFY)
+        hub = Hub(device(HubKind.MAKERZOID), makerzoid_layout=MakerzoidLayout.TWO_EXTERNAL)
+        await hub.connect()
+        await hub.set_light(255, 0, 0)
+        hub._client.fail_once_data.add(p.makerzoid_frame([0, 0, 0], [6, 6, 0, 0]))
+        with self.assertRaises(BleakError):
+            await hub.set_light(0, 0, 255)
+        await hub.start_motor("A", 40)
+        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([40, 0, 0], [1, 1, 0, 0]))
+        with self.assertRaises(ValueError):
+            await hub.set_light(0, 0, 0, channels=(3,))
+        await hub.disconnect()
+
+    async def test_pending_light_write_does_not_run_during_disconnect(self):
+        FakeClient.uuids = (p.LWP_CHAR,)
+        FakeClient.initial = {p.LWP_CHAR: [attach(0x32, 0x17)]}
+        hub = Hub(device(HubKind.LEGO))
+        await hub.connect()
+        await hub._lock.acquire()
+        light = asyncio.create_task(hub.set_light(1, 2, 3))
+        await asyncio.sleep(0)
+        closing = asyncio.create_task(hub.disconnect())
+        await asyncio.sleep(0)
+        hub._lock.release()
+        with self.assertRaises(HubError):
+            await light
+        await closing
+        self.assertNotIn(bytes([10, 0, 0x81, 0x32, 0x11, 0x51, 1, 1, 2, 3]),
+                         [data for _, data, _ in hub._client.writes])
+
+    async def test_battery_and_unsupported_light(self):
+        FakeClient.uuids = (p.UART_WRITE, p.BATTERY_LEVEL)
+        hub = Hub(device(HubKind.CIRCUIT_CUBE))
+        await hub.connect()
+        with patch.object(hub._client, "read_gatt_char", return_value=bytearray([77])):
+            self.assertEqual(await hub.read_battery_level(), 77)
+        with patch.object(hub._client, "read_gatt_char", return_value=bytearray([101])):
+            with self.assertRaisesRegex(HubError, "Invalid battery"):
+                await hub.read_battery_level()
+        with self.assertRaisesRegex(HubError, "not supported"):
+            await hub.set_light(0, 0, 0)
+        await hub.disconnect()
+        with self.assertRaisesRegex(HubError, "disconnected"):
+            await hub.read_battery_level()
+
+    async def test_wedo_buttons_current_warning_and_light_restore(self):
+        FakeClient.uuids = (p.WEDO_OUTPUT, p.WEDO_INPUT, p.WEDO_PORTS, p.WEDO_VALUES,
+                            p.WEDO_BUTTON, p.WEDO_HIGH_CURRENT)
+        hub = Hub(device(HubKind.LEGO))
+        await hub.connect()
+        self.assertIsNone(await hub.read_battery_level())
+        await hub.set_light(1, 2, 3)
+        hub._client.notify(p.WEDO_BUTTON, [1])
+        self.assertEqual(hub.reading("hub", "hub_button").value, 1)
+        hub._client.notify(p.WEDO_VALUES, [0, 3, 0x59, 2])  # 601 mA
+        await asyncio.sleep(0.75)
+        self.assertEqual(hub.reading("hub", "high_load").value, 1)
+        self.assertEqual(hub.reading("hub", "current_ma").value, 601)
+        hub._client.notify(p.WEDO_HIGH_CURRENT, [1])
+        hub._client.notify(p.WEDO_VALUES, [0, 3, 0xc1, 1])  # 449 mA
+        self.assertEqual(hub.reading("hub", "high_load").value, 0)
+        await hub.set_light(9, 8, 7)
+        hub._client.notify(p.WEDO_HIGH_CURRENT, [0])
+        await asyncio.sleep(0.55)
+        self.assertEqual(hub.reading("hub", "high_current").value, 0)
+        outputs = [data for uuid, data, _ in hub._client.writes if uuid == p.WEDO_OUTPUT]
+        self.assertIn(bytes([6, 4, 3, 255, 0, 0]), outputs)
+        self.assertEqual(outputs[-1], bytes([6, 4, 3, 9, 8, 7]))
+        await hub.disconnect()
+
+    async def test_lwp_stall_and_electrical_alerts_are_independent(self):
+        FakeClient.uuids = (p.LWP_CHAR,)
+        FakeClient.initial = {p.LWP_CHAR: [attach(0, 0x27), attach(0x32, 0x17)]}
+        hub = Hub(device(HubKind.LEGO))
+        await hub.connect()
+        await hub.start_motor("A", 50)
+        hub._client.notify(p.LWP_CHAR, [10, 0, 0x47, 0, 2, 1, 0, 0, 0, 1])
+        hub._client.notify(p.LWP_CHAR, [8, 0, 0x45, 0, 0, 0, 0, 0])
+        hub._client.notify(p.LWP_CHAR, [6, 0, 3, 4, 4, 255])
+        await asyncio.sleep(1.05)
+        self.assertEqual(hub.reading("A", "motor_stall").value, 1)
+        self.assertEqual(hub.reading("hub", "over_power").value, 1)
+        hub._client.notify(p.LWP_CHAR, [8, 0, 0x45, 0, 3, 0, 0, 0])
+        self.assertEqual(hub.reading("A", "motor_stall").value, 0)
+        self.assertIn(("hub", "over_power"), hub._warnings)
+        hub._client.notify(p.LWP_CHAR, [6, 0, 3, 4, 4, 0])
+        self.assertEqual(hub.reading("hub", "over_power").value, 0)
+        await hub.stop_motor("A")
+        await hub.disconnect()
+
+    async def test_stall_requires_encoder_data_and_stop_cancels_monitoring(self):
+        FakeClient.uuids = (p.LWP_CHAR,)
+        FakeClient.initial = {p.LWP_CHAR: [attach(0, 0x26)]}
+        hub = Hub(device(HubKind.LEGO))
+        await hub.connect()
+        await hub.start_motor("A", 40)
+        with self.assertLogs("motoloom.hub", level="WARNING") as logs:
+            await asyncio.sleep(1.05)
+        self.assertIn("stall monitoring unavailable", " ".join(logs.output))
+        with self.assertRaises(HubError):
+            hub.reading("A", "motor_stall")
+        await hub.stop_motor("A")
+        self.assertNotIn("A", hub._stall_watching)
+        await hub.disconnect()

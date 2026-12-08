@@ -8,6 +8,9 @@ WEDO_PORTS = "00001527-1212-efde-1523-785feabcd123"
 WEDO_INPUT = "00001563-1212-efde-1523-785feabcd123"
 WEDO_OUTPUT = "00001565-1212-efde-1523-785feabcd123"
 WEDO_VALUES = "00001560-1212-efde-1523-785feabcd123"
+WEDO_BUTTON = "00001526-1212-efde-1523-785feabcd123"
+WEDO_HIGH_CURRENT = "00001529-1212-efde-1523-785feabcd123"
+BATTERY_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
 LWP_SERVICE = "00001623-1212-efde-1623-785feabcd123"
 LWP_CHAR = "00001624-1212-efde-1623-785feabcd123"
 UART_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -67,7 +70,10 @@ def _round_positive(value: float) -> int:
     return math.floor(value + 0.5)
 
 
-def makerzoid_frame(speeds: list[int]) -> bytes:
+def makerzoid_frame(speeds: list[int], lights: list[int] | None = None) -> bytes:
+    if len(speeds) != 3 or (lights is not None and
+                            (len(lights) != 4 or any(not 0 <= c <= 7 for c in lights))):
+        raise ValueError("Expected three motor speeds and four light indices")
     encoded = []
     for speed in speeds:
         if speed == 0:
@@ -76,7 +82,7 @@ def makerzoid_frame(speeds: list[int]) -> bytes:
         power = max(1, min(10, _round_positive(1 + (abs(speed) - 40) * 9 / 60)))
         magnitude = _round_positive(7 + (power - 1) * 7 / 9)
         encoded.append((-magnitude if speed < 0 else magnitude) & 0xFF)
-    return bytes((0xFF, 0xFE, 9, 1, 2, *encoded, 0, 0, 0, 0, 0xFD, 0xFC))
+    return bytes((0xFF, 0xFE, 9, 1, 2, *encoded, *(lights or [0, 0, 0, 0]), 0xFD, 0xFC))
 
 
 class LwpMessages:
