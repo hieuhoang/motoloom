@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """List supported hubs without connecting."""
 
 import argparse

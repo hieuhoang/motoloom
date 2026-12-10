@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Print sensor and remote-button readings; press Ctrl+C to stop."""
 
 import argparse

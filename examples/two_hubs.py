@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Connect two selected hubs at the same time without moving motors."""
 
 import argparse

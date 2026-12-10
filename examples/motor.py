@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Run one motor forward and backward; make sure it can move safely."""
 
 import argparse

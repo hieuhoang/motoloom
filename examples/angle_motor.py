@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Move a LEGO encoder motor to angles relative to its starting position."""
 
 import argparse
