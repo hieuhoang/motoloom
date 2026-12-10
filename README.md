@@ -39,7 +39,7 @@ async def main():
         await asyncio.sleep(2)
         print(hub.peripherals)
         if hub.peripherals.get("A") == "motor":
-            await hub.start_motor("A", 50)  # signed power: -100 to 100
+            await hub.start_motor("A", 5)  # signed power: -10 to 10
             try:
                 await asyncio.sleep(1)
             finally:
@@ -52,8 +52,9 @@ async def main():
 asyncio.run(main())
 ```
 
-`await hub.set_power("A", 30)` changes the magnitude of a running motor while
-retaining its direction. Zero stops it; use `start_motor` to start it again.
+`await hub.set_power("A", 3)` changes the magnitude of a running motor while
+retaining its direction. Power settings are 0–10; zero stops the motor. Starting
+uses signed power from -10 to 10, with nonzero levels mapped to speeds 40–100.
 `hub.reading(port, kind)` returns the most recent `SensorReading`, or raises
 `HubError` if none is available. `timestamp` is from `time.monotonic()`, so
 callers can reject stale readings. The `readings()` iterator consumes one
@@ -185,9 +186,9 @@ Select a discovered `HubKind.CIRCUIT_CUBE` and use ports `A`, `B`, and `C`:
 ```python
 cube = next(h for h in await discover() if h.kind == HubKind.CIRCUIT_CUBE)
 async with Hub(cube) as hub:
-    await hub.start_motor("A", 40)
-    await hub.start_motor("B", -40)
-    await hub.set_power("B", 65)  # keeps B's reverse direction
+    await hub.start_motor("A", 4)
+    await hub.start_motor("B", -4)
+    await hub.set_power("B", 6)  # keeps B's reverse direction
     await hub.stop_motor("B")     # does not stop A
     # Leaving the context also stops A.
 ```
@@ -268,8 +269,8 @@ Choose `SINGLE_INTERNAL` explicitly; the hub does not identify its layout.
 from motoloom import Hub, MakerzoidLayout
 
 async with Hub(makerzoid_device, makerzoid_layout=MakerzoidLayout.SINGLE_INTERNAL) as hub:
-    await hub.start_motor("A", 40)
-    await hub.set_power("A", 100)
+    await hub.start_motor("A", 4)
+    await hub.set_power("A", 10)
     await hub.stop_motor("A")
 ```
 
@@ -304,8 +305,8 @@ Hub 3 has two internal motors and one external motor output. Select
 ```python
 async with Hub(makerzoid_device,
                makerzoid_layout=MakerzoidLayout.TWO_INTERNAL_ONE_EXTERNAL) as hub:
-    await hub.start_motor("A", 40)
-    await hub.start_motor("B", -40)
+    await hub.start_motor("A", 4)
+    await hub.start_motor("B", -4)
     await hub.stop_motor("A")  # B keeps running
     # Leaving the context also stops B.
 ```

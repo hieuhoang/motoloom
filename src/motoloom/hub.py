@@ -17,6 +17,14 @@ _MAKER_COLORS = ((0, 0, 0), (255, 0, 0), (255, 128, 0), (255, 255, 0),
                  (0, 255, 0), (0, 255, 255), (0, 0, 255), (128, 0, 255))
 
 
+def _motor_power_to_speed(power: int) -> int:
+    """Map signed 1-10 power to signed 40-100 BLE speed; preserve zero."""
+    if power == 0:
+        return 0
+    magnitude = 40 + ((abs(power) - 1) * 60 + 4) // 9
+    return magnitude if power > 0 else -magnitude
+
+
 class Hub:
     """One explicitly selected Bluetooth hub. Use as an async context manager."""
 
@@ -913,9 +921,9 @@ class Hub:
         await self._position_operation(port, angle, speed)
 
     async def start_motor(self, port: str, power: int) -> None:
-        """Start in the sign's direction, with power from -100 to 100."""
-        if isinstance(power, bool) or not isinstance(power, int) or not -100 <= power <= 100:
-            raise ValueError("power must be an integer from -100 to 100")
+        """Start in the sign's direction, with power from -10 to 10."""
+        if isinstance(power, bool) or not isinstance(power, int) or not -10 <= power <= 10:
+            raise ValueError("power must be an integer from -10 to 10")
         async with self._motor_lock:
             if self._closing:
                 raise HubError("Hub is disconnecting")
@@ -942,10 +950,11 @@ class Hub:
     async def _set_motor(self, port: str, power: int) -> None:
         self._motor_port(port)
         version = self._versions.get(port)
+        speed = _motor_power_to_speed(power)
         if self._protocol == "makerzoid":
             async with self._lock:
                 speeds = self._maker_speeds.copy()
-                speeds[ord(port) - 65] = power
+                speeds[ord(port) - 65] = speed
                 characteristic = self._require_characteristic(p.UART_WRITE)
                 self._uncertain_motors.add(port)
                 await self._client.write_gatt_char(
@@ -953,12 +962,12 @@ class Hub:
                     response="write" in characteristic.properties)
                 self._maker_speeds = speeds
         elif self._protocol == "cube":
-            await self._write(p.UART_WRITE, p.cube_motor(port, power), uncertain_motor=port)
+            await self._write(p.UART_WRITE, p.cube_motor(port, speed), uncertain_motor=port)
         elif self._protocol == "lwp":
-            await self._write(p.LWP_CHAR, p.lwp_motor(port, power),
+            await self._write(p.LWP_CHAR, p.lwp_motor(port, speed),
                               port_version=(port, version))
         else:
-            await self._write(p.WEDO_OUTPUT, p.wedo_motor(port, power), response=True,
+            await self._write(p.WEDO_OUTPUT, p.wedo_motor(port, speed), response=True,
                               port_version=(port, version), uncertain_motor=port)
         if not self.connected or self._versions.get(port) != version:
             raise HubError(f"Motor on {port} changed or disconnected during the command")
@@ -970,9 +979,9 @@ class Hub:
             self._speeds.pop(port, None)
 
     async def set_power(self, port: str, power: int) -> None:
-        """Change a running motor's power, retaining its direction."""
-        if isinstance(power, bool) or not isinstance(power, int) or not 0 <= power <= 100:
-            raise ValueError("power must be an integer from 0 to 100")
+        """Set a running motor's power from 0 to 10, retaining its direction."""
+        if isinstance(power, bool) or not isinstance(power, int) or not 0 <= power <= 10:
+            raise ValueError("power must be an integer from 0 to 10")
         async with self._motor_lock:
             if self._closing:
                 raise HubError("Hub is disconnecting")

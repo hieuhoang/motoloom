@@ -77,8 +77,8 @@ class ExampleHub:
 class ExampleTests(unittest.IsolatedAsyncioTestCase):
     async def test_motor_and_angle_examples_command_and_disconnect(self):
         for module, expected in (
-            (motor, [("start", "A", 40), ("power", "A", 80), ("stop", "A"),
-                     ("start", "A", -40), ("stop", "A"), ("disconnect",)]),
+            (motor, [("start", "A", 4), ("power", "A", 8), ("stop", "A"),
+                     ("start", "A", -4), ("stop", "A"), ("disconnect",)]),
             (angle_motor, [("zero", "A"), ("angle", "A", 90, 30),
                            ("angle", "A", -90, 30), ("angle", "A", 0, 30),
                            ("stop", "A"), ("disconnect",)]),

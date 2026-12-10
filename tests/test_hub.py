@@ -102,12 +102,35 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hub.reading("B", "color").value, 9)
         self.assertEqual(hub.reading("B", "distance").value, 4)
         self.assertEqual(hub.reading("hub_tilt", "tilt").value, (-45, -20))
-        await hub.start_motor("A", -70)
-        await hub.set_power("A", 30)
-        self.assertEqual(hub._client.writes[-1][1], p.lwp_motor("A", -30))
+        await hub.start_motor("A", -7)
+        await hub.set_power("A", 3)
+        self.assertEqual(hub._client.writes[-1][1], p.lwp_motor("A", -53))
+        await hub.set_power("A", 0)
+        self.assertEqual(hub._client.writes[-1][1], p.lwp_motor("A", 0))
         hub._client.notify(p.LWP_CHAR, attach(0, 0x27))
         await hub.disconnect()
         self.assertEqual(hub._client.writes[-1][1], p.lwp_motor("A", 0))
+
+    async def test_motor_power_levels_match_calibrated_speed_range(self):
+        FakeClient.uuids = (p.LWP_CHAR,)
+        FakeClient.initial = {p.LWP_CHAR: [attach(0, 0x27)]}
+        hub = Hub(device(HubKind.LEGO))
+        await hub.connect()
+        for power, speed in enumerate((40, 47, 53, 60, 67, 73, 80, 87, 93, 100), 1):
+            with self.subTest(power=power):
+                await hub.start_motor("A", power)
+                self.assertEqual(hub._client.writes[-1][1], p.lwp_motor("A", speed))
+        for power, speed in ((-1, -40), (-5, -67), (-10, -100)):
+            with self.subTest(power=power):
+                await hub.start_motor("A", power)
+                self.assertEqual(hub._client.writes[-1][1], p.lwp_motor("A", speed))
+        for power in (-11, 11, True):
+            with self.subTest(invalid_power=power):
+                with self.assertRaises(ValueError):
+                    await hub.start_motor("A", power)
+        with self.assertRaises(ValueError):
+            await hub.set_power("A", 11)
+        await hub.disconnect()
 
     async def test_control_hub_color_distance_sensor_across_ports(self):
         FakeClient.uuids = (p.LWP_CHAR,)
@@ -350,8 +373,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hub.reading("A", "tilt").value, (-10, 20))
         self.assertIn((p.WEDO_INPUT, p.wedo_sensor_setup("A", 0x22), False),
                       hub._client.writes)
-        await hub.start_motor("B", 50)
-        self.assertIn((p.WEDO_OUTPUT, p.wedo_motor("B", 50), True), hub._client.writes)
+        await hub.start_motor("B", 5)
+        self.assertIn((p.WEDO_OUTPUT, p.wedo_motor("B", 67), True), hub._client.writes)
         hub._client.notify(p.WEDO_PORTS, [1, 0])
         with self.assertRaises(HubError):
             hub.reading("A", "tilt")
@@ -377,9 +400,9 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         FakeClient.initial = {p.WEDO_PORTS: [[1, 1, 0, 1]]}
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
-        hub._client.fail_once_data.add(p.wedo_motor("A", 40))
+        hub._client.fail_once_data.add(p.wedo_motor("A", 67))
         with self.assertRaisesRegex(BleakError, "write result unknown"):
-            await hub.start_motor("A", 40)
+            await hub.start_motor("A", 5)
         await hub.disconnect()
         self.assertIn((p.WEDO_OUTPUT, p.wedo_motor("A", 0), True), hub._client.writes)
 
@@ -389,7 +412,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
         await hub._lock.acquire()
-        pending = asyncio.create_task(hub.start_motor("A", 40))
+        pending = asyncio.create_task(hub.start_motor("A", 5))
         await asyncio.sleep(0)
         hub._client.notify(p.WEDO_PORTS, [1, 0])
         hub._client.notify(p.WEDO_PORTS, [1, 1, 0, 0x22])
@@ -406,44 +429,44 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             Hub(device(HubKind.POSSIBLE_CIRCUIT_CUBE))
         hub = Hub(device(HubKind.POSSIBLE_CIRCUIT_CUBE), confirm_circuit_cube=True)
         await hub.connect()
-        await hub.start_motor("C", -100)
+        await hub.start_motor("C", -10)
         self.assertEqual(hub._client.writes[-1][1], b"-255c")
         with self.assertRaises(ValueError):
-            await hub.start_motor("D", 10)
+            await hub.start_motor("D", 1)
         await hub.disconnect()
 
     async def test_cube_controls_three_motors_independently(self):
         FakeClient.uuids = (p.UART_WRITE,)
         hub = Hub(device(HubKind.CIRCUIT_CUBE))
         await hub.connect()
-        await hub.start_motor("A", 40)
-        await hub.start_motor("B", -40)
-        await hub.start_motor("C", 40)
-        await hub.set_power("B", 65)
+        await hub.start_motor("A", 4)
+        await hub.start_motor("B", -4)
+        await hub.start_motor("C", 4)
+        await hub.set_power("B", 6)
         await hub.stop_motor("B")
         await hub.disconnect()
         self.assertEqual([data for _, data, _ in hub._client.writes], [
-            b"+102a", b"-102b", b"+102c", b"-166b", b"+000b", b"+000a", b"+000c",
+            b"+153a", b"-153b", b"+153c", b"-186b", b"+000b", b"+000a", b"+000c",
         ])
 
     async def test_cube_failed_start_is_stopped_during_disconnect(self):
         FakeClient.uuids = (p.UART_WRITE,)
         hub = Hub(device(HubKind.CIRCUIT_CUBE))
         await hub.connect()
-        hub._client.fail_once_data.add(b"+102a")
+        hub._client.fail_once_data.add(b"+153a")
         with self.assertRaisesRegex(BleakError, "write result unknown"):
-            await hub.start_motor("A", 40)
+            await hub.start_motor("A", 4)
         await hub.disconnect()
         self.assertEqual([data for _, data, _ in hub._client.writes],
-                         [b"+102a", b"+000a"])
+                         [b"+153a", b"+000a"])
 
     async def test_cube_reports_failure_to_stop_an_uncertain_motor(self):
         FakeClient.uuids = (p.UART_WRITE,)
         hub = Hub(device(HubKind.CIRCUIT_CUBE))
         await hub.connect()
-        hub._client.fail_once_data.update((b"+102a", b"+000a"))
+        hub._client.fail_once_data.update((b"+153a", b"+000a"))
         with self.assertRaises(BleakError):
-            await hub.start_motor("A", 40)
+            await hub.start_motor("A", 4)
         with self.assertRaisesRegex(HubError, "Failed to stop"):
             await hub.disconnect()
         self.assertFalse(hub.connected)
@@ -454,9 +477,9 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             Hub(device(HubKind.MAKERZOID))
         hub = Hub(device(HubKind.MAKERZOID), makerzoid_layout=MakerzoidLayout.TWO_EXTERNAL)
         await hub.connect()
-        await hub.start_motor("A", 50)
-        await hub.start_motor("B", -100)
-        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([50, -100, 0]))
+        await hub.start_motor("A", 5)
+        await hub.start_motor("B", -10)
+        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([67, -100, 0]))
         hub._client.notify(p.UART_NOTIFY, [255, 254, 14, 1, 0, 0, 2, 8, 101, 103,
                                          0, 0, 0, 0, 0, 0, 0, 253, 252])
         self.assertEqual(hub.reading("distance_2", "distance").value, 6)
@@ -498,12 +521,12 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                   makerzoid_layout=MakerzoidLayout.TWO_INTERNAL_ONE_EXTERNAL)
         await hub.connect()
         self.assertEqual(hub.peripherals, {port: "motor_output" for port in ("A", "B", "C")})
-        await hub.start_motor("A", 40)
-        await hub.start_motor("B", -70)
-        await hub.start_motor("C", 100)
-        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([40, -70, 100]))
+        await hub.start_motor("A", 4)
+        await hub.start_motor("B", -7)
+        await hub.start_motor("C", 10)
+        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([60, -80, 100]))
         await hub.stop_motor("A")
-        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([0, -70, 100]))
+        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([0, -80, 100]))
         hub._client.notify(p.UART_NOTIFY, [255, 254, 14, 1, 0, 0, 0, 4, 255, 255,
                                          0, 0, 0, 0, 0, 0, 0, 253, 252])
         self.assertEqual(hub.reading("distance_2", "distance").value, 4)
@@ -517,8 +540,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         FakeClient.initial = {p.LWP_CHAR: [attach(0, 1), attach(1, 1)]}
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
-        await hub.start_motor("A", 50)
-        await hub.start_motor("B", 50)
+        await hub.start_motor("A", 5)
+        await hub.start_motor("B", 5)
         hub._client.fail_stop_ports.add(0)
         with self.assertRaisesRegex(HubError, "Failed to stop"):
             await hub.disconnect()
@@ -533,7 +556,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(HubError, "disconnected unexpectedly"):
             await anext(hub.readings())
         with self.assertRaisesRegex(HubError, "disconnected"):
-            await hub.start_motor("A", 50)
+            await hub.start_motor("A", 5)
 
     async def test_retries_only_the_known_bluez_local_abort(self):
         FakeClient.uuids = (p.UART_WRITE,)
@@ -598,14 +621,14 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
         await hub._lock.acquire()
-        pending = asyncio.create_task(hub.start_motor("A", 50))
+        pending = asyncio.create_task(hub.start_motor("A", 5))
         await asyncio.sleep(0)
         hub._client.notify(p.LWP_CHAR, [5, 0, 4, 0, 0])
         hub._client.notify(p.LWP_CHAR, attach(0, 0x22))
         hub._lock.release()
         with self.assertRaisesRegex(HubError, "changed"):
             await pending
-        self.assertFalse(any(data == p.lwp_motor("A", 50)
+        self.assertFalse(any(data == p.lwp_motor("A", 67)
                              for _, data, _ in hub._client.writes))
         await hub.disconnect()
 
@@ -621,16 +644,16 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 hub.reading(port, kind)
         self.assertEqual(hub.peripherals, {"A": "motor_output"})
         with self.assertRaises(ValueError):
-            await hub.start_motor("B", 50)
+            await hub.start_motor("B", 5)
         await hub.disconnect()
 
     async def test_makerzoid_failed_start_is_stopped_during_disconnect(self):
         FakeClient.uuids = (p.UART_WRITE, p.UART_NOTIFY)
         hub = Hub(device(HubKind.MAKERZOID), makerzoid_layout=MakerzoidLayout.SINGLE_INTERNAL)
         await hub.connect()
-        hub._client.fail_once_data.add(p.makerzoid_frame([50, 0, 0]))
+        hub._client.fail_once_data.add(p.makerzoid_frame([67, 0, 0]))
         with self.assertRaises(BleakError):
-            await hub.start_motor("A", 50)
+            await hub.start_motor("A", 5)
         with self.assertRaisesRegex(HubError, "uncertain"):
             await hub.set_light(255, 0, 0)
         await hub.disconnect()
@@ -642,18 +665,18 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
         await hub._lock.acquire()
-        start = asyncio.create_task(hub.start_motor("A", 50))
+        start = asyncio.create_task(hub.start_motor("A", 5))
         await asyncio.sleep(0)
         closing = asyncio.create_task(hub.disconnect())
         await asyncio.sleep(0)
-        late_start = asyncio.create_task(hub.start_motor("B", 50))
+        late_start = asyncio.create_task(hub.start_motor("B", 5))
         hub._lock.release()
         await start
         await closing
         with self.assertRaises(HubError):
             await late_start
         motor_writes = [data for _, data, _ in hub._client.writes if data[2] == 0x81]
-        self.assertEqual(motor_writes, [p.lwp_motor("A", 50), p.lwp_motor("A", 0)])
+        self.assertEqual(motor_writes, [p.lwp_motor("A", 67), p.lwp_motor("A", 0)])
 
     async def test_lwp_light_uses_detected_remote_port_and_button_setup(self):
         FakeClient.uuids = (p.LWP_CHAR,)
@@ -676,13 +699,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub = Hub(device(HubKind.MAKERZOID),
                   makerzoid_layout=MakerzoidLayout.TWO_INTERNAL_ONE_EXTERNAL)
         await hub.connect()
-        await hub.start_motor("A", -50)
+        await hub.start_motor("A", -5)
         await hub.set_light(0, 255, 0, channels=(1, 3))
         self.assertEqual(hub._client.writes[-1][1],
-                         p.makerzoid_frame([-50, 0, 0], [4, 0, 4, 0]))
-        await hub.start_motor("B", 80)
+                         p.makerzoid_frame([-67, 0, 0], [4, 0, 4, 0]))
+        await hub.start_motor("B", 8)
         self.assertEqual(hub._client.writes[-1][1],
-                         p.makerzoid_frame([-50, 80, 0], [4, 0, 4, 0]))
+                         p.makerzoid_frame([-67, 87, 0], [4, 0, 4, 0]))
         await hub.set_light(0, 0, 255, channels=(2, 4))
         await hub.disconnect()
         self.assertEqual(hub._client.writes[-1][1],
@@ -696,8 +719,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub._client.fail_once_data.add(p.makerzoid_frame([0, 0, 0], [6, 6, 0, 0]))
         with self.assertRaises(BleakError):
             await hub.set_light(0, 0, 255)
-        await hub.start_motor("A", 40)
-        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([40, 0, 0], [1, 1, 0, 0]))
+        await hub.start_motor("A", 4)
+        self.assertEqual(hub._client.writes[-1][1], p.makerzoid_frame([60, 0, 0], [1, 1, 0, 0]))
         with self.assertRaises(ValueError):
             await hub.set_light(0, 0, 0, channels=(3,))
         await hub.disconnect()
@@ -764,7 +787,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         FakeClient.initial = {p.LWP_CHAR: [attach(0, 0x27), attach(0x32, 0x17)]}
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
-        await hub.start_motor("A", 50)
+        await hub.start_motor("A", 5)
         hub._client.notify(p.LWP_CHAR, [10, 0, 0x47, 0, 2, 1, 0, 0, 0, 1])
         hub._client.notify(p.LWP_CHAR, [8, 0, 0x45, 0, 0, 0, 0, 0])
         hub._client.notify(p.LWP_CHAR, [6, 0, 3, 4, 4, 255])
@@ -784,7 +807,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         FakeClient.initial = {p.LWP_CHAR: [attach(0, 0x26)]}
         hub = Hub(device(HubKind.LEGO))
         await hub.connect()
-        await hub.start_motor("A", 40)
+        await hub.start_motor("A", 4)
         with self.assertLogs("motoloom.hub", level="WARNING") as logs:
             await asyncio.sleep(1.05)
         self.assertIn("stall monitoring unavailable", " ".join(logs.output))
