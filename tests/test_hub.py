@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from motoloom import DiscoveredHub, Hub, HubError, HubKind, MakerzoidLayout, RemoteButtonState
+from motoloom import DiscoveredHub, Hub, HubError, HubKind, MakerzoidLayout, RemoteButtonState, StaleReadingError
 from motoloom import protocols as p
 from bleak.exc import BleakDBusError, BleakError
 
@@ -84,6 +84,144 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.patcher.stop)
         FakeClient.initial = {}
         FakeClient.connect_errors = ()
+
+    async def test_event_waiters_broadcast_and_latch_threshold_without_consuming_stream(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            waits = [asyncio.create_task(hub.wait_for_reading(
+                "C", "distance", predicate=lambda reading: reading.value == 3,
+                timeout=1)) for _ in range(2)]
+            await asyncio.sleep(0)
+            hub._publish("D", "distance", 3)
+            hub._publish("C", "distance", 3)
+            hub._publish("C", "distance", 8)
+            readings = await asyncio.gather(*waits)
+            self.assertEqual([reading.value for reading in readings], [3, 3])
+            self.assertEqual((await anext(hub.readings())).port, "D")
+            self.assertFalse(hub._reading_waiters)
+
+    async def test_event_wait_cached_exclusion_timeout_and_cancellation(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            hub._publish("C", "distance", 4)
+            self.assertEqual((await hub.wait_for_reading("C", "distance")).value, 4)
+            with self.assertRaises(TimeoutError):
+                await hub.wait_for_reading("C", "distance", include_cached=False, timeout=0.01)
+            pending = asyncio.create_task(hub.wait_for_reading(
+                "C", "distance", predicate=lambda reading: False, max_age=1))
+            await asyncio.sleep(0)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            self.assertFalse(hub._reading_waiters)
+
+    async def test_event_wait_freshness_resets_even_when_predicate_does_not_match(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            hub._publish("C", "distance", 8)
+            pending = asyncio.create_task(hub.wait_for_reading(
+                "C", "distance", predicate=lambda reading: reading.value == 3,
+                max_age=0.08))
+            await asyncio.sleep(0.05)
+            hub._publish("C", "distance", 7)
+            await asyncio.sleep(0.05)
+            self.assertFalse(pending.done())
+            with self.assertRaisesRegex(StaleReadingError, "stale"):
+                await pending
+
+    async def test_event_wait_fails_on_detach_disconnect_and_setup_error(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        for failure in ("detach", "disconnect", "setup"):
+            with self.subTest(failure=failure):
+                hub = Hub(device(HubKind.CIRCUIT_CUBE))
+                await hub.connect()
+                hub._peripherals["C"] = "distance"
+                pending = asyncio.create_task(hub.wait_for_reading("C", "distance"))
+                await asyncio.sleep(0)
+                if failure == "detach":
+                    hub._attached("C", None)
+                    with self.assertRaisesRegex(HubError, "detached"):
+                        await hub.wait_for_reading("C", "distance", timeout=1)
+                elif failure == "disconnect":
+                    await hub._client.disconnect()
+                else:
+                    hub._emit(HubError("setup failed"))
+                with self.assertRaises(HubError):
+                    await pending
+                if failure == "setup":
+                    with self.assertRaisesRegex(HubError, "setup failed"):
+                        await hub.wait_for_reading("C", "distance")
+                await hub.disconnect()
+
+    async def test_event_predicate_failure_is_isolated_and_timeouts_are_validated(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            def fail(reading):
+                raise ValueError("predicate failed")
+            pending = asyncio.create_task(hub.wait_for_reading("C", "distance", predicate=fail))
+            await asyncio.sleep(0)
+            hub._publish("C", "distance", 3)
+            with self.assertRaisesRegex(ValueError, "predicate failed"):
+                await pending
+            self.assertEqual((await hub.wait_for_reading("C", "distance")).value, 3)
+            for value in (0, -1, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    await hub.wait_for_reading("C", "distance", timeout=value)
+                with self.assertRaises(ValueError):
+                    await hub.wait_for_reading("C", "distance", max_age=value)
+
+    async def test_wait_disconnected_wakes_on_explicit_disconnect(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        hub = Hub(device(HubKind.CIRCUIT_CUBE))
+        await hub.connect()
+        pending = asyncio.create_task(hub.wait_disconnected())
+        await asyncio.sleep(0)
+        self.assertFalse(pending.done())
+        await hub.disconnect()
+        await pending
+
+    async def test_group_start_validates_before_writes_and_rolls_back_partial_failure(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            with self.assertRaises(ValueError):
+                await hub.start_motors({"A": 1, "B": 11})
+            self.assertEqual(hub._client.writes, [])
+            hub._client.fail_once_data.add(p.cube_motor("B", -40))
+            with self.assertRaisesRegex(BleakError, "write result unknown"):
+                await hub.start_motors({"A": 1, "B": -1})
+            self.assertEqual([data for _, data, _ in hub._client.writes][-2:],
+                             [p.cube_motor("A", 0), p.cube_motor("B", 0)])
+
+    async def test_group_start_cancellation_stops_all_selected_ports(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            starting_b = asyncio.Event()
+            start = hub.start_motor
+            async def slow_start(port, power):
+                if port == "B" and power:
+                    starting_b.set()
+                    await asyncio.sleep(60)
+                await start(port, power)
+            with patch.object(hub, "start_motor", side_effect=slow_start):
+                pending = asyncio.create_task(hub.start_motors({"A": 1, "B": -1}))
+                await starting_b.wait()
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+            self.assertEqual([data for _, data, _ in hub._client.writes][-2:],
+                             [p.cube_motor("A", 0), p.cube_motor("B", 0)])
+
+    async def test_group_stop_attempts_other_ports_after_timeout_or_failure(self):
+        FakeClient.uuids = (p.UART_WRITE,)
+        async with Hub(device(HubKind.CIRCUIT_CUBE)) as hub:
+            async def fail(port):
+                if port == "A":
+                    await asyncio.sleep(60)
+                raise BleakError("B stop failed")
+            with patch.object(hub, "stop_motor", side_effect=fail) as stop:
+                with self.assertRaisesRegex(HubError, "TimeoutError; B stop failed"):
+                    await hub.stop_motors(["A", "B"], timeout=0.01)
+                self.assertEqual([call.args[0] for call in stop.await_args_list], ["A", "B"])
 
     async def test_lwp_attach_sensor_setup_and_fragmented_values(self):
         FakeClient.uuids = (p.LWP_CHAR,)

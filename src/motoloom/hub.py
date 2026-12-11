@@ -1,6 +1,9 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+import math
+import time
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Coroutine, Any
 
 from bleak import BleakClient, BleakScanner
@@ -8,13 +11,52 @@ from bleak.exc import BleakDBusError, BleakError
 from bleak.backends.characteristic import BleakGATTCharacteristic
 
 from . import protocols as p
-from .models import DiscoveredHub, HubError, HubKind, MakerzoidLayout, RemoteButtonState, SensorReading
+from .models import DiscoveredHub, HubError, HubKind, MakerzoidLayout, RemoteButtonState, SensorReading, StaleReadingError
 
 _LOG = logging.getLogger(__name__)
 _TYPES = {0x01: "motor", 0x02: "motor", 0x26: "motor", 0x27: "motor",
           0x22: "tilt", 0x23: "distance", 0x25: "color_distance"}
 _MAKER_COLORS = ((0, 0, 0), (255, 0, 0), (255, 128, 0), (255, 255, 0),
                  (0, 255, 0), (0, 255, 255), (0, 0, 255), (128, 0, 255))
+
+
+def _positive_timeout(value: float | None, name: str) -> None:
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise ValueError(f"{name} must be a positive finite number")
+
+
+@dataclass(eq=False)
+class _ReadingWaiter:
+    port: str
+    kind: str
+    future: asyncio.Future[SensorReading]
+    predicate: Callable[[SensorReading], bool] | None
+    max_age: float | None
+    timer: asyncio.TimerHandle | None = None
+
+    def receive(self, reading: SensorReading) -> None:
+        if self.future.done() or (reading.port, reading.kind) != (self.port, self.kind):
+            return
+        if self.timer:
+            self.timer.cancel()
+        if self.max_age is not None:
+            remaining = self.max_age - (time.monotonic() - reading.timestamp)
+            if remaining <= 0:
+                self.expire()
+                return
+            self.timer = asyncio.get_running_loop().call_later(remaining, self.expire)
+        try:
+            matches = self.predicate is None or self.predicate(reading)
+        except Exception as error:
+            self.future.set_exception(error)
+        else:
+            if matches:
+                self.future.set_result(reading)
+
+    def expire(self) -> None:
+        if not self.future.done():
+            self.future.set_exception(StaleReadingError(
+                f"{self.kind.capitalize()} reading on {self.port} is stale"))
 
 
 def _motor_power_to_speed(power: int) -> int:
@@ -46,6 +88,9 @@ class Hub:
         self._versions: dict[str, int] = {}
         self._readings: dict[tuple[str, str], SensorReading] = {}
         self._events: asyncio.Queue[SensorReading | Exception] = asyncio.Queue(maxsize=1024)
+        self._reading_waiters: set[_ReadingWaiter] = set()
+        self._failure: Exception | None = None
+        self._disconnect_event = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
         self._speeds: dict[str, int] = {}
         self._uncertain_motors: set[str] = set()
@@ -95,6 +140,8 @@ class Hub:
         await self.disconnect()
 
     def _disconnected(self, _: object) -> None:
+        self._disconnect_event.set()
+        self._fail_reading_waiters(HubError("Hub disconnected; motors may still be running"))
         self._reset_safety()
         self._light_port = None
         self._interrupt_position(None, "Hub disconnected during motor position command")
@@ -124,6 +171,8 @@ class Hub:
         self._light_port = None
         self._light_color = (0, 0, 255)
         self._events = asyncio.Queue(maxsize=1024)
+        self._failure = None
+        self._disconnect_event.clear()
         refreshed_device = False
         try:
             for attempt in range(3):
@@ -296,6 +345,9 @@ class Hub:
         if (kind is not None and self._peripherals.get(port) == kind
                 and self._motor_types.get(port) == (device_type if kind == "motor" else None)):
             return
+        if port in self._peripherals or kind is None:
+            self._fail_reading_waiters(HubError(f"Peripheral on {port} changed or detached"),
+                                       port=port)
         self._interrupt_position(port, f"Peripheral on {port} changed")
         self._stop_stall_watch(port)
         self._encoder_enabled.discard(port)
@@ -527,10 +579,61 @@ class Hub:
         self._emit(reading)
 
     def _emit(self, event: SensorReading | Exception) -> None:
+        if isinstance(event, Exception):
+            self._failure = event
+            self._fail_reading_waiters(event)
+        else:
+            for waiter in tuple(self._reading_waiters):
+                waiter.receive(event)
         if self._events.full():
             self._events.get_nowait()
             _LOG.warning("Sensor event queue full; dropping the oldest event")
         self._events.put_nowait(event)
+
+    def _fail_reading_waiters(self, error: Exception, *, port: str | None = None) -> None:
+        for waiter in tuple(self._reading_waiters):
+            if not waiter.future.done() and (port is None or waiter.port == port):
+                waiter.future.set_exception(error)
+
+    async def wait_for_reading(
+        self, port: str, kind: str, *,
+        predicate: Callable[[SensorReading], bool] | None = None,
+        timeout: float | None = None, max_age: float | None = None,
+        include_cached: bool = True,
+    ) -> SensorReading:
+        """Wait independently of readings(); predicates run on the hub's event loop."""
+        _positive_timeout(timeout, "timeout")
+        _positive_timeout(max_age, "max_age")
+        if self._failure is not None:
+            raise self._failure
+        if not self.connected:
+            raise HubError("Hub is disconnected")
+        if port in self._versions and port not in self._peripherals:
+            raise HubError(f"Peripheral on {port} changed or detached")
+        future: asyncio.Future[SensorReading] = asyncio.get_running_loop().create_future()
+        waiter = _ReadingWaiter(port, kind, future, predicate, max_age)
+        self._reading_waiters.add(waiter)
+        try:
+            if include_cached and (reading := self._readings.get((port, kind))) is not None:
+                waiter.receive(reading)
+            try:
+                return await asyncio.wait_for(future, timeout)
+            except asyncio.TimeoutError as error:
+                if not future.cancelled():
+                    raise
+                raise TimeoutError(
+                    f"No matching {kind} reading on {port} within {timeout} seconds"
+                ) from error
+        finally:
+            self._reading_waiters.discard(waiter)
+            if waiter.timer:
+                waiter.timer.cancel()
+            future.cancel()
+
+    async def wait_disconnected(self) -> None:
+        """Return when this connection closes, without consuming sensor events."""
+        if self.connected:
+            await self._disconnect_event.wait()
 
     def reading(self, port: str, kind: str) -> SensorReading:
         """Return the latest reading, or raise if none is available."""
@@ -994,6 +1097,40 @@ class Hub:
     async def stop_motor(self, port: str) -> None:
         await self.start_motor(port, 0)
 
+    async def start_motors(self, powers: Mapping[str, int], *,
+                           stop_timeout: float = 2.0) -> None:
+        """Start sequentially; on failure or cancellation stop every selected port."""
+        _positive_timeout(stop_timeout, "stop_timeout")
+        selected = dict(powers)
+        for port, power in selected.items():
+            self._motor_port(port)
+            if isinstance(power, bool) or not isinstance(power, int) or not -10 <= power <= 10:
+                raise ValueError("power must be an integer from -10 to 10")
+        try:
+            for port, power in selected.items():
+                await self.start_motor(port, power)
+        except BaseException:
+            await self.stop_motors(selected, timeout=stop_timeout)
+            raise
+
+    async def stop_motors(self, ports: Iterable[str] | None = None, *,
+                          timeout: float = 2.0) -> None:
+        """Attempt every stop, with a per-port timeout; report any failures."""
+        _positive_timeout(timeout, "timeout")
+        selected = (sorted(self._speeds.keys() | self._uncertain_motors | self._position_motors)
+                    if ports is None else list(dict.fromkeys(ports)))
+        failures: list[Exception] = []
+        for port in selected:
+            try:
+                await asyncio.wait_for(self.stop_motor(port), timeout=timeout)
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise HubError(
+                f"Could not stop motor(s) on {self.device.address}; switch off the motor hub: "
+                + "; ".join(str(error) or type(error).__name__ for error in failures)
+            ) from failures[0]
+
     async def disconnect(self, *, stop_motors: bool = True) -> None:
         """Stop motors commanded by this instance, then release the connection."""
         self._closing = True
@@ -1022,6 +1159,8 @@ class Hub:
                 self._uncertain_motors.clear()
                 self._position_motors.clear()
                 self._emit(HubError("Hub disconnected"))
+                if not self.connected:
+                    self._disconnect_event.set()
         if failures:
             raise HubError(
                 f"Failed to stop {len(failures)} motor(s); motors may still be running: "

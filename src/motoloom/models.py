@@ -62,3 +62,7 @@ class SensorReading:
 
 class HubError(Exception):
     """A hub operation failed or its connection was lost."""
+
+
+class StaleReadingError(HubError):
+    """A sensor has not supplied a fresh reading within the requested age."""

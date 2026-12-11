@@ -66,6 +66,89 @@ Each `Hub` is independent; keep multiple instances connected to control multiple
 hubs. LEGO port attachment is asynchronous. Circuit Cube and Makerzoid motor
 outputs are configured outputs, not proof that motors are attached.
 
+### Event-driven reading waits
+
+```python
+reading = await hub.wait_for_reading(
+    "C", "distance",
+    predicate=lambda reading: isinstance(reading.value, int) and reading.value <= 5,
+    timeout=5,
+    max_age=2,
+)
+```
+
+`wait_for_reading` checks the cached reading by default, then waits for BLE
+notifications without polling. Set `include_cached=False` to require a new
+notification. Each waiter receives its own matching event, independently of
+other waiters and the existing `readings()` queue. A briefly matching value is
+latched even if another notification arrives before the waiting task resumes.
+Predicates must be fast, nonblocking functions; exceptions propagate to that
+waiter without breaking other consumers.
+
+`timeout` bounds the entire wait and raises `TimeoutError`. `max_age` raises
+`StaleReadingError` (a `HubError`) if the cached reading is already stale or
+notifications stop after a reading is received. Every subsequent notification
+for that port/kind refreshes the freshness deadline, even when the predicate
+does not match. With no reading yet (or `include_cached=False`), freshness
+starts with the first new reading: use `timeout` to bound the initial wait.
+Both limits must be positive finite seconds, or `None` to disable the limit.
+Disconnection, a reported detach/replacement, and sensor-setup errors wake
+pending waits with `HubError`. Stream errors remain visible to new waits until
+reconnection. `await hub.wait_disconnected()` independently waits for connection
+closure without consuming sensor events.
+
+### Grouped motor commands
+
+```python
+await hub.start_motors({"A": 1, "B": -1})
+try:
+    # Your monitoring/controller runs here.
+    await asyncio.sleep(0.5)
+finally:
+    await hub.stop_motors(("A", "B"), timeout=2)
+```
+
+`start_motors` validates all selected ports and powers before the first command.
+If starting fails or is cancelled, it attempts to stop every selected port
+before propagating the error. `stop_timeout` sets that rollback's per-port
+timeout (default 2 seconds). `stop_motors` attempts every selected stop even
+after a failure or timeout and raises `HubError` describing failures. Omit
+`ports` to stop all motors this instance tracks as running or uncertain.
+Commands remain sequential, not simultaneous or atomic; group methods do not
+provide an on-hub watchdog, active braking, or protection against lost BLE
+commands. Controllers must still monitor during startup and enforce time limits.
+
+### Optional synchronous API
+
+```python
+from motoloom import SyncSession
+
+with SyncSession() as session:
+    devices = session.discover()
+    selected = next(device for device in devices if device.address == "HUB_ADDRESS")
+    with session.hub(selected) as hub:
+        reading = hub.wait_for_reading("C", "distance", timeout=10)
+        print(reading.value)
+```
+
+The synchronous facade adds blocking versions of connection, cached and
+event-driven reading, individual/grouped motor, battery, light, and motor
+position methods. `SyncSession.hub` accepts the same Makerzoid-layout and
+Circuit Cube confirmation options as `Hub`. One persistent background event
+loop runs discovery and all hubs in the session, so BLE notifications continue
+while caller code blocks or sleeps. Several hubs can be nested in the same
+session. The async API remains unchanged and is recommended for concurrent
+controllers.
+
+Use the synchronous API from ordinary foreground code. Predicates run on the
+background event loop and cannot call the synchronous API (this raises
+`RuntimeError`, rather than deadlocking). Calls propagate errors; interrupting
+a blocking call cancels its operation and waits for cancellation cleanup.
+Hub/session contexts stop tracked motors and disconnect on exit, with cleanup
+failures reported. Sessions are single-use; wrappers cannot be used after their
+session closes. Do not mix a synchronous wrapper's internal `Hub` with another
+event loop. Like the async API, blocking calls cannot guarantee a physical stop.
+
 ## Example scripts
 
 Run these from the project root after installation:
