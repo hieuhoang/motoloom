@@ -18,7 +18,9 @@ def add_hub_options(parser: argparse.ArgumentParser, *, other: bool = False) -> 
     )
 
 
-def select_hub(hubs: list[DiscoveredHub], args: argparse.Namespace, *, other: bool = False) -> Hub:
+def select_hub_settings(
+    hubs: list[DiscoveredHub], args: argparse.Namespace, *, other: bool = False,
+) -> tuple[DiscoveredHub, MakerzoidLayout | None, bool]:
     prefix = "other_" if other else ""
     address = getattr(args, prefix + "address")
     device = next((hub for hub in hubs if hub.address.lower() == address.lower()), None)
@@ -31,6 +33,11 @@ def select_hub(hubs: list[DiscoveredHub], args: argparse.Namespace, *, other: bo
     if confirmed and device.kind != HubKind.POSSIBLE_CIRCUIT_CUBE:
         raise ValueError(f"{address} is not an unidentified UART device")
     layout = MakerzoidLayout(layout_name) if layout_name else None
+    return device, layout, confirmed
+
+
+def select_hub(hubs: list[DiscoveredHub], args: argparse.Namespace, *, other: bool = False) -> Hub:
+    device, layout, confirmed = select_hub_settings(hubs, args, other=other)
     return Hub(device, makerzoid_layout=layout, confirm_circuit_cube=confirmed)
 
 

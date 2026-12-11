@@ -158,6 +158,9 @@ python examples/discover.py
 python examples/discover.py --monitor
 python examples/motor.py --address HUB_ADDRESS --port A
 python examples/sensors.py --address HUB_ADDRESS
+python examples/wait_for_distance.py --address HUB_ADDRESS --port C --threshold 5 --near-is lower
+python examples/sync_sensor.py --address HUB_ADDRESS --port C
+python examples/group_motors.py --address HUB_ADDRESS --power-a 1 --power-b -1
 python examples/hub_status.py --address HUB_ADDRESS --rgb 255 0 0
 python examples/angle_motor.py --address HUB_ADDRESS --port B
 python examples/two_hubs.py --address HUB_ADDRESS --other-address OTHER_ADDRESS
@@ -171,8 +174,16 @@ For the second hub in `two_hubs.py`, use `--other-makerzoid-layout` or
 Only for a verified Circuit Cube classified as `POSSIBLE_CIRCUIT_CUBE`, add
 `--confirm-circuit-cube`. Run each script with `--help` for its options.
 
-The motor and angle examples physically move motors: make the setup safe before
-running them. The sensors example prints tilt, distance, color, remote-button
+The motor, grouped-motor and angle examples physically move motors: raise the
+wheels and make the setup safe before running them. The grouped-motor example
+runs A and B for one second after startup, with explicit powers, and attempts
+to stop both in `finally`; commands are sequential and BLE failure can prevent
+stopping. The distance-wait and synchronous examples do not move motors.
+For the distance wait, calibrate the sensor's 0–10 scale and choose whether
+readings go lower or higher when near; the threshold shown is only an example.
+The wait times out after 10 seconds and reports a stale reading after 2 seconds
+without updates; sensors that notify only on change may produce stale errors
+while the distance is unchanged. The sensors example prints tilt, distance, color, remote-button
 and hub-button readings until interrupted with Ctrl+C. Makerzoid distance
 channels can be reported even without an attached sensor.
 `hub_status.py` also prints button and safety readings; omit `--rgb` to leave

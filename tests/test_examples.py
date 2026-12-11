@@ -6,7 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from motoloom import HubError, RemoteButtonState, SensorReading
 
@@ -16,6 +16,9 @@ sensors = importlib.import_module("sensors")
 angle_motor = importlib.import_module("angle_motor")
 two_hubs = importlib.import_module("two_hubs")
 hub_status = importlib.import_module("hub_status")
+wait_for_distance = importlib.import_module("wait_for_distance")
+group_motors = importlib.import_module("group_motors")
+sync_sensor = importlib.import_module("sync_sensor")
 sys.path.pop(0)
 
 
@@ -130,3 +133,71 @@ class ExampleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Battery percentage: 75", output.getvalue())
         self.assertIn("hub_button = 0", output.getvalue())
         self.assertEqual(hub.calls, [("light", 0, 255, 0, (1, 3)), ("disconnect",)])
+
+    async def test_distance_wait_uses_selected_port_and_threshold(self):
+        hub = ExampleHub()
+        hub.wait_for_reading = AsyncMock(return_value=SensorReading("C", "distance", 3, 10))
+        with patch.object(sys, "argv", ["wait_for_distance", "--address", "test",
+                                        "--port", "C", "--threshold", "4", "--near-is", "lower"]):
+            with patch.object(wait_for_distance, "discover", return_value=[]):
+                with patch.object(wait_for_distance, "select_hub", return_value=hub):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        await wait_for_distance.main()
+        call = hub.wait_for_reading.await_args
+        self.assertEqual(call.args, ("C", "distance"))
+        self.assertEqual(call.kwargs["timeout"], 10)
+        predicate = call.kwargs["predicate"]
+        self.assertTrue(predicate(SensorReading("C", "distance", 4, 1)))
+        self.assertFalse(predicate(SensorReading("C", "distance", 5, 1)))
+        self.assertIn("C: distance=3", output.getvalue())
+        self.assertFalse(hub.connected)
+
+    async def test_group_example_stops_both_if_start_fails(self):
+        hub = ExampleHub()
+        hub.peripherals = {"A": "motor", "B": "motor"}
+        hub.start_motors = AsyncMock(side_effect=HubError("start failed"))
+        hub.stop_motors = AsyncMock()
+        with patch.object(sys, "argv", ["group_motors", "--address", "test",
+                                        "--power-a", "1", "--power-b", "-1"]):
+            with patch.object(group_motors, "discover", return_value=[]):
+                with patch.object(group_motors, "select_hub", return_value=hub):
+                    with self.assertRaisesRegex(HubError, "start failed"):
+                        await group_motors.main()
+        hub.start_motors.assert_awaited_once_with({"A": 1, "B": -1})
+        hub.stop_motors.assert_awaited_once_with(("A", "B"))
+        self.assertFalse(hub.connected)
+
+    async def test_group_example_runs_briefly_and_stops_both(self):
+        hub = ExampleHub()
+        hub.peripherals = {"A": "motor", "B": "motor"}
+        hub.start_motors = AsyncMock()
+        hub.stop_motors = AsyncMock()
+        with patch.object(sys, "argv", ["group_motors", "--address", "test",
+                                        "--power-a", "1", "--power-b", "-1"]):
+            with patch.object(group_motors, "discover", return_value=[]):
+                with patch.object(group_motors, "select_hub", return_value=hub):
+                    with patch.object(group_motors.asyncio, "sleep", new=AsyncMock()) as sleep:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            await group_motors.main()
+        hub.start_motors.assert_awaited_once_with({"A": 1, "B": -1})
+        sleep.assert_awaited_once_with(1)
+        hub.stop_motors.assert_awaited_once_with(("A", "B"))
+        self.assertFalse(hub.connected)
+
+    def test_synchronous_example_uses_session_and_waits_for_selected_sensor(self):
+        session = MagicMock()
+        hub = session.hub.return_value.__enter__.return_value
+        hub.wait_for_reading.return_value = SensorReading("C", "distance", 6, 1)
+        device = object()
+        with patch.object(sys, "argv", ["sync_sensor", "--address", "test", "--port", "C"]):
+            with patch.object(sync_sensor, "SyncSession") as factory:
+                factory.return_value.__enter__.return_value = session
+                with patch.object(sync_sensor, "select_hub_settings",
+                                  return_value=(device, None, False)):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        sync_sensor.main()
+        session.hub.assert_called_once_with(device, makerzoid_layout=None,
+                                            confirm_circuit_cube=False)
+        hub.wait_for_reading.assert_called_once_with("C", "distance", timeout=10)
+        self.assertIn("C: distance=6", output.getvalue())
+        factory.return_value.__exit__.assert_called_once()
